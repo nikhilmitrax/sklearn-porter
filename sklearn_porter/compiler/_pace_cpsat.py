@@ -539,7 +539,7 @@ def find_separating_sample_cpsat(
                 orig_margin = float(po[po_pred] - max(others_o)) if others_o else 1.0
 
                 valid_orig = (orig_margin > eta - 1e-9) if eta > 0.0 else True
-                if valid_orig and (po_pred != pc_pred or abs(pc[po_pred] - np.max(pc)) <= 1e-4):
+                if valid_orig and po_pred != pc_pred:
                     seen_cells.add(cell_key)
                     found_samples.append(x_vec)
                 else:
@@ -549,7 +549,10 @@ def find_separating_sample_cpsat(
                     pc2 = _eval_weighted_proba(ens, wc, x64.reshape(1, -1))[0]
                     po2_pred = int(np.argmax(po2))
                     pc2_pred = int(np.argmax(pc2))
-                    if po2_pred != pc2_pred:
+                    others_o2 = [po2[c] for c in range(K) if c != po2_pred]
+                    orig_margin2 = float(po2[po2_pred] - max(others_o2)) if others_o2 else 1.0
+                    valid_orig2 = (orig_margin2 > eta - 1e-9) if eta > 0.0 else True
+                    if valid_orig2 and po2_pred != pc2_pred:
                         seen_cells.add(cell_key)
                         found_samples.append(x64)
         elif status == cp_model.INFEASIBLE:

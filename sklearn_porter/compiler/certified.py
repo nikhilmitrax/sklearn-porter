@@ -125,7 +125,7 @@ def compile_certified_badag(
     # Optional Stage 1: PACE CP-SAT faithful pruning when ensemble is moderately large
     if use_pace_preprune and ens.n_trees >= 15 and time_limit_s >= 4.0:
         pace_budget = min(0.4 * time_limit_s, 6.0)
-        box_b = compute_box_bounds(X_ref, pad_frac=0.05) if (in_dist and X_calib is not None) else None
+        box_b = compute_box_bounds(X_ref, pad_fraction=0.05) if (in_dist and X_calib is not None) else None
         fipe_res = prune_ensemble_fipe(
             ens,
             X_train=X_ref,
@@ -142,7 +142,7 @@ def compile_certified_badag(
 
     rem_time = max(1.0, time_limit_s - (time.perf_counter() - t0))
     domain = (
-        InDistDomain.from_data(work_ens, X_ref, n_clusters=min(4, max(1, len(X_ref) // 30)), pad_frac=0.05)
+        InDistDomain.from_data(work_ens, X_ref, n_clusters=min(4, max(1, len(X_ref) // 30)), pad_ratio=0.05)
         if (in_dist and X_calib is not None and len(X_calib) >= 10)
         else None
     )

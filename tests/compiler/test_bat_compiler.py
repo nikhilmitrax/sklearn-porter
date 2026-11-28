@@ -170,6 +170,60 @@ def test_certified_mode_iris_and_moons():
     assert np.array_equal(compiled.predict(X_te[hc]), rf.predict(X_te[hc]))
 
 
+def test_certified_mode_in_dist_with_calib():
+    """Regression test: default in_dist=True with X_calib runs both PACE box bounds and InDistDomain."""
+    pytest.importorskip("ortools")
+    X_m, y_m = make_moons(n_samples=300, noise=0.22, random_state=7)
+    X_tr, X_te, y_tr, _ = _split(X_m, y_m)
+    rf = RandomForestClassifier(n_estimators=16, max_depth=3, random_state=7).fit(X_tr, y_tr)
+
+    compiled, report = compile_ensemble(
+        rf,
+        mode="certified",
+        X_calib=X_tr,
+        eta=0.10,
+        in_dist=True,
+        preserve_proba=True,
+        time_limit_s=10.0,
+        random_state=7,
+    )
+    assert isinstance(compiled, CompiledTreeDAG)
+    assert float(np.mean(compiled.predict(X_te) == rf.predict(X_te))) >= 0.90
+
+
+def test_pace_cpsat_oracle_only_returns_disagreements():
+    """Regression test: CP-SAT separation oracle never accepts points where orig and cand agree."""
+    pytest.importorskip("ortools")
+    from sklearn_porter.compiler._pace_cpsat import (
+        _eval_weighted_proba,
+        find_separating_sample_cpsat,
+    )
+
+    d = load_iris()
+    X_tr, _, y_tr, _ = _split(d.data, d.target)
+    rf = RandomForestClassifier(n_estimators=10, max_depth=3, random_state=0).fit(X_tr, y_tr)
+    ens = EnsembleIR.from_sklearn_ensemble(rf)
+
+    # Identical candidate weights -> must be UNSAT (no separating sample)
+    w_orig = np.full(ens.n_trees, 1.0 / ens.n_trees, dtype=np.float64)
+    cex_same, status_same = find_separating_sample_cpsat(
+        ens, w_cand=w_orig, w_orig=w_orig, eta=0.05, time_limit_s=5.0, return_status=True
+    )
+    assert status_same == "UNSAT"
+    assert cex_same is None
+
+    # Truncated candidate weights -> any returned sample MUST genuinely disagree with orig
+    w_cand = np.zeros(ens.n_trees, dtype=np.float64)
+    w_cand[0] = 1.0
+    cex_diff, status_diff = find_separating_sample_cpsat(
+        ens, w_cand=w_cand, w_orig=w_orig, eta=0.05, time_limit_s=5.0, return_status=True
+    )
+    if status_diff == "SAT" and cex_diff is not None:
+        po = _eval_weighted_proba(ens, w_orig, cex_diff)
+        pc = _eval_weighted_proba(ens, w_cand, cex_diff)
+        assert np.all(np.argmax(po, axis=1) != np.argmax(pc, axis=1))
+
+
 # ---------------------------------------------------------------------------
 # 3. Auto Mode Across All 3 Tiers + ExtraTreesClassifier + No-X_calib
 # ---------------------------------------------------------------------------
