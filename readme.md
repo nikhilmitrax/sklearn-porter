@@ -533,9 +533,9 @@ src_exact = Estimator(clf, language='rust', template='attached', optimization='e
 
 # 2. Approximate / Distilled (opt-in, requires `calibration_data=X_train`):
 #    - 'distill_auto'      : Born-Again Single Tree if validation fidelity >= target_fidelity,
-#                            else branchless CatBoost-style Oblivious Trees
-#    - 'distill_tree'      : Born-Again Single Decision Tree (~4-6 ns/sample on simple datasets)
-#    - 'distill_oblivious' : Branchless bit-packed Symmetric Trees + L1 LUT (~30-165 ns/sample)
+#                            else branchless Oblivious Trees adaptively sized (8..64 trees) to target_fidelity
+#    - 'distill_tree'      : Born-Again Single Decision Tree (~2-7 ns/sample on simple datasets)
+#    - 'distill_oblivious' : Branchless bit-packed Symmetric Trees + L1 LUT (~30-180 ns/sample)
 #    - 'distill_mlp'       : Tiny ReLU MLP trained on soft teacher probabilities
 #    - 'early_exit'        : Greedy tree ordering + Beta-Binomial confidence cascade (~99%+ fidelity)
 #    - 'prune'             : Sparse weighted sub-forest (Greedy-KL/MSE) + exact weight-dominance exit

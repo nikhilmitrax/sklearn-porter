@@ -395,6 +395,11 @@ def _fit_oblivious_ensemble(
     lr: float = 0.25,
     l2_reg: float = 2.0,
     max_bins: int = 48,
+    X_val: Optional[np.ndarray] = None,
+    y_val_teacher: Optional[np.ndarray] = None,
+    target_fidelity: Optional[float] = None,
+    min_trees: int = 8,
+    eval_step: int = 4,
 ):
     X = np.asarray(X, dtype=np.float32)
     P_t = np.asarray(P_teacher, dtype=np.float64)
@@ -420,11 +425,23 @@ def _fit_oblivious_ensemble(
         init_logits = il.astype(np.float32)
         F = np.tile(il, (n, 1)).astype(np.float64)
 
+    track_val = (X_val is not None and y_val_teacher is not None and len(X_val) > 0)
+    if track_val:
+        X_v = np.asarray(X_val, dtype=np.float32)
+        y_v = np.asarray(y_val_teacher, dtype=np.int64)
+        F_val = (
+            np.full(len(X_v), float(init_logits[0]), dtype=np.float64)
+            if is_binary
+            else np.tile(init_logits.astype(np.float64), (len(X_v), 1))
+        )
+        best_val_fid = -1.0
+        best_n_trees = min(n_trees, max(eval_step, min_trees))
+
     splits = []
     leaf_tables = []
     n_leaves = 1 << depth
 
-    for _ in range(n_trees):
+    for t_step in range(1, n_trees + 1):
         if is_binary:
             p = _sigmoid_np(F)
             G = p - y_target
@@ -505,6 +522,29 @@ def _fit_oblivious_ensemble(
             F += w32[bucket]
             leaf_tables.append(w32)
         splits.append(tree_splits)
+
+        if track_val:
+            val_bucket = np.zeros(len(X_v), dtype=np.int32)
+            for d_idx, (bf, bthr) in enumerate(tree_splits):
+                val_bucket |= (X_v[:, bf] > bthr).astype(np.int32) << d_idx
+            F_val += leaf_tables[-1][val_bucket]
+            if t_step >= min_trees and (t_step % eval_step == 0 or t_step == n_trees):
+                val_preds = (
+                    (F_val > 0.0).astype(np.int64)
+                    if is_binary
+                    else np.argmax(F_val, axis=1)
+                )
+                val_fid = float(np.mean(val_preds == y_v))
+                if val_fid > best_val_fid + 1e-12:
+                    best_val_fid = val_fid
+                    best_n_trees = t_step
+                if target_fidelity is not None and val_fid >= target_fidelity:
+                    best_n_trees = t_step
+                    break
+
+    if track_val and best_n_trees < len(splits):
+        splits = splits[:best_n_trees]
+        leaf_tables = leaf_tables[:best_n_trees]
 
     return is_binary, init_logits, splits, leaf_tables
 
@@ -1089,9 +1129,10 @@ def generate_distilled_auto(
     target_fidelity: float = 0.97,
     opt_kwargs: Optional[Dict] = None,
 ) -> str:
-    """Validation-gated auto-distillation: Born-Again Tree (~4-6ns) if it meets
+    """Validation-gated auto-distillation: Born-Again Tree (~2-7ns) if it meets
     `target_fidelity` on an internal held-out split of `calibration_data`,
-    otherwise Branchless Oblivious Trees (~97-165ns).
+    otherwise Branchless Oblivious Trees with adaptive `n_trees` (in steps of 4
+    between `min_trees` and `max_trees`) sized to reach `target_fidelity`.
     """
     opts = opt_kwargs or {}
     seed = int(opts.get('seed', 42))
@@ -1102,6 +1143,7 @@ def generate_distilled_auto(
     # Internal 80/20 split of calibration_data (strictly no test leakage):
     use_tree = False
     best_depth = 8
+    selected_oblivious_trees: Optional[int] = None
     try:
         sss = StratifiedShuffleSplit(n_splits=1, test_size=0.2, random_state=seed)
         tr_idx, va_idx = next(sss.split(X_tr, y_teacher))
@@ -1129,12 +1171,38 @@ def generate_distilled_auto(
                 best_depth = d
                 break
 
+        # Adaptive oblivious tree sizing (unless user explicitly pinned n_trees):
+        if not use_tree and 'n_trees' not in opts:
+            depth = int(opts.get('depth', 5))
+            lr = float(opts.get('lr', 0.25))
+            l2_reg = float(opts.get('l2_reg', 2.0))
+            min_trees = int(opts.get('min_trees', 8))
+            max_trees = int(opts.get('max_trees', 64))
+            _, _, val_splits, _ = _fit_oblivious_ensemble(
+                X_aug_in,
+                P_aug_in,
+                teacher=estimator,
+                n_trees=max_trees,
+                depth=depth,
+                lr=lr,
+                l2_reg=l2_reg,
+                X_val=X_va,
+                y_val_teacher=y_va_t,
+                target_fidelity=target_fidelity,
+                min_trees=min_trees,
+                eval_step=4,
+            )
+            selected_oblivious_trees = len(val_splits)
+
     if use_tree:
         tree_opts = dict(opts)
         tree_opts.setdefault('max_depth', best_depth)
         return generate_distilled_tree(
             estimator, meta_info, plas, converter, calibration_data, tree_opts
         )
+    obl_opts = dict(opts)
+    if selected_oblivious_trees is not None:
+        obl_opts['n_trees'] = selected_oblivious_trees
     return generate_distilled_oblivious(
-        estimator, meta_info, plas, converter, calibration_data, opts
+        estimator, meta_info, plas, converter, calibration_data, obl_opts
     )

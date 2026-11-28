@@ -712,6 +712,59 @@ def test_rust_distill_auto_picks_single_tree_on_iris(tmp_path: Path):
     assert float(np.mean(preds == clf.predict(X_te))) >= 0.95
 
 
+def test_rust_distill_auto_adaptive_oblivious_sizing(tmp_path: Path):
+    """Verify distill_auto adaptively varies oblivious n_trees with target_fidelity and honors explicit n_trees."""
+    import re
+    from sklearn.model_selection import train_test_split
+
+    digits = load_digits()
+    X_tr, X_te, y_tr, _ = train_test_split(
+        digits.data, digits.target, test_size=0.25, stratify=digits.target, random_state=42
+    )
+    clf = RandomForestClassifier(n_estimators=50, random_state=42).fit(X_tr, y_tr)
+
+    code_lo = Estimator(
+        clf,
+        language='rust',
+        template='attached',
+        optimization='distill_auto',
+        calibration_data=X_tr,
+        target_fidelity=0.94,
+        optimization_kwargs={'n_samples': 6000, 'max_trees': 40},
+    ).port(to_json=True)
+    code_hi = Estimator(
+        clf,
+        language='rust',
+        template='attached',
+        optimization='distill_auto',
+        calibration_data=X_tr,
+        target_fidelity=0.97,
+        optimization_kwargs={'n_samples': 6000, 'max_trees': 40},
+    ).port(to_json=True)
+
+    m_lo = re.search(r'const N_TREES: usize = (\d+);', code_lo)
+    m_hi = re.search(r'const N_TREES: usize = (\d+);', code_hi)
+    assert m_lo is not None and m_hi is not None
+    t_lo, t_hi = int(m_lo.group(1)), int(m_hi.group(1))
+    assert t_lo % 4 == 0 and t_hi % 4 == 0
+    assert 8 <= t_lo < t_hi <= 40
+
+    # Explicit n_trees override must be respected:
+    code_pinned = Estimator(
+        clf,
+        language='rust',
+        template='attached',
+        optimization='distill_auto',
+        calibration_data=X_tr,
+        target_fidelity=0.97,
+        optimization_kwargs={'n_trees': 12, 'n_samples': 4000},
+    ).port(to_json=True)
+    assert 'const N_TREES: usize = 12;' in code_pinned
+
+    preds_hi, _ = _run_batch_and_strict_compile(code_hi, X_te, tmp_path, 'digits_auto_hi')
+    assert float(np.mean(preds_hi == clf.predict(X_te))) >= 0.93
+
+
 def test_rust_optimization_error_handling_and_module_helpers(tmp_path: Path):
     """Validate error messages for invalid options and verify module-level helper API."""
     from sklearn.svm import SVC
