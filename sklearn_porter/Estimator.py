@@ -712,7 +712,7 @@ class Estimator:
         cmd = language.value.CMD_EXECUTE
         cmd_args = {}
 
-        if language in (enum.Language.C, enum.Language.GO):
+        if language in (enum.Language.C, enum.Language.GO, enum.Language.RUST):
             cmd_args['dest_path'] = str(src_path.parent / src_path.stem)
         elif language is enum.Language.JAVA:
             if bool(class_paths):
@@ -821,7 +821,7 @@ class Estimator:
 
         cmd_args = {}
 
-        if language in (enum.Language.C, enum.Language.GO):
+        if language in (enum.Language.C, enum.Language.GO, enum.Language.RUST):
             cmd_args['src_path'] = str(src_path)
             cmd_args['dest_path'] = str(src_path.parent / src_path.stem)
             created_files.append((src_path.parent / src_path.stem))

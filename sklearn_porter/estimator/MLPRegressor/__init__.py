@@ -1,6 +1,5 @@
 # scikit-learn
-from sklearn.neural_network.multilayer_perceptron import \
-    MLPRegressor as MLPRegressorClass
+from sklearn.neural_network import MLPRegressor as MLPRegressorClass
 
 # sklearn-porter
 from sklearn_porter import enums as enum

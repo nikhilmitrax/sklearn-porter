@@ -5,8 +5,7 @@ from typing import Tuple, Union, Callable
 from loguru import logger as L
 
 # scikit-learn
-from sklearn.neighbors.classification import \
-    KNeighborsClassifier as KNeighborsClassifierClass
+from sklearn.neighbors import KNeighborsClassifier as KNeighborsClassifierClass
 
 # sklearn-porter
 from sklearn_porter import enums as enum

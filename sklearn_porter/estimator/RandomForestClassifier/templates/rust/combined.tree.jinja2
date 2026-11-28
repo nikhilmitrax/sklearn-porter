@@ -1,0 +1,10 @@
+{% if rust_inline_never %}#[inline(never)]
+{% endif %}{% if rust_all_pure %}
+fn tree_{{ method_index }}(features: &[f32; N_FEATURES], counts: &mut [u32; N_CLASSES]) {
+{{ tree }}
+}
+{% else %}
+fn tree_{{ method_index }}(features: &[f32; N_FEATURES], probas: &mut [f64; N_CLASSES]) {
+{{ tree }}
+}
+{% endif %}

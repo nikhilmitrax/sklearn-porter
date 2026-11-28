@@ -48,6 +48,11 @@ class RandomForestClassifier(EstimatorBase, EstimatorApiABC):
             enum.Template.ATTACHED: enum.ALL_METHODS,
             enum.Template.EXPORTED: enum.ALL_METHODS,
         },
+        enum.Language.RUST: {
+            enum.Template.ATTACHED: enum.ALL_METHODS,
+            enum.Template.COMBINED: enum.ALL_METHODS,
+            enum.Template.EXPORTED: enum.ALL_METHODS,
+        },
     }
 
     estimator = None  # type: RandomForestClassifierClass
@@ -180,6 +185,10 @@ class RandomForestClassifier(EstimatorBase, EstimatorApiABC):
         # Make 'attached' variant:
         if template == enum.Template.ATTACHED:
             tpl_class = tpls.get_template('attached.class')
+            if language is enum.Language.RUST:
+                plas.update(self._build_rust_attached_data(converter))
+                return tpl_class.render(**plas)
+
             tpl_init = tpls.get_template('init')
             model_data = self.model_data.get('estimators')
             model_data = dumps(model_data, separators=(',', ':'))
@@ -198,6 +207,11 @@ class RandomForestClassifier(EstimatorBase, EstimatorApiABC):
         # Make 'combined' variant:
         # Pick templates:
         tpl_indent = tpls.get_template('indent').render()
+        rust_all_pure = (
+            self._is_all_pure() if language is enum.Language.RUST else False
+        )
+        if language is enum.Language.RUST:
+            plas['rust_all_pure'] = rust_all_pure
 
         # Generate functions:
         out_fns = []
@@ -208,7 +222,8 @@ class RandomForestClassifier(EstimatorBase, EstimatorApiABC):
                 converter=converter,
                 method_index=str(idx),
                 class_name=plas.get('class_name'),
-                model_data=model_data
+                model_data=model_data,
+                rust_all_pure=rust_all_pure,
             )
             out_fns.append(out_fn)
         out_fns = '\n'.join(out_fns)
@@ -233,7 +248,9 @@ class RandomForestClassifier(EstimatorBase, EstimatorApiABC):
         plas_copy.update(dict(methods=out_fns, method_calls=out_calls))
         out_method = tpl_method.render(**plas_copy)
 
-        if language in (enum.Language.JAVA, enum.Language.JS):
+        if language in (
+            enum.Language.JAVA, enum.Language.JS, enum.Language.RUST
+        ):
             n_indents = 1
             out_method = indent(out_method, n_indents * tpl_indent)
             out_method = out_method[(n_indents * len(tpl_indent)):]
@@ -245,6 +262,260 @@ class RandomForestClassifier(EstimatorBase, EstimatorApiABC):
         out_class = tpl_class.render(**copy_plas)
         return out_class
 
+    @staticmethod
+    def _floor_f32(val: float) -> float:
+        """
+        Return the largest finite float32 <= val so `(x: f32) <= threshold`
+        matches scikit-learn's `(x as f64) <= threshold` comparison exactly.
+        """
+        if np.isnan(val):
+            return float('nan')
+        if val == float('inf'):
+            return float('inf')
+        if val == float('-inf'):
+            return float('-inf')
+        f32 = np.float32(val)
+        if np.isinf(f32):
+            return (
+                float(np.finfo(np.float32).max) if val > 0 else float('-inf')
+            )
+        if float(f32) > val:
+            f32 = np.nextafter(f32, np.float32(-np.inf))
+        return float(f32)
+
+    @staticmethod
+    def _format_rust_float(
+        val: float, suffix: str, converter: Callable[[object], str]
+    ) -> str:
+        """Format a float value as a valid Rust typed floating-point literal."""
+        if np.isnan(val):
+            return '{}::NAN'.format(suffix)
+        if np.isinf(val):
+            return (
+                '{}::INFINITY'.format(suffix)
+                if val > 0 else '{}::NEG_INFINITY'.format(suffix)
+            )
+        s = converter(val).strip()
+        if s.endswith('.'):
+            s += '0'
+        return '{}_{}'.format(s, suffix)
+
+    def _is_all_pure(self) -> bool:
+        """Check whether every reachable leaf in the forest is pure."""
+        for est_data in self.model_data.get('estimators'):
+            thresholds = est_data['thresholds']
+            classes = est_data['classes']
+            for idx, thr in enumerate(thresholds):
+                if thr == -2.0:
+                    counts = classes[idx]
+                    non_zero = sum(1 for c in counts if c > 0)
+                    if non_zero != 1:
+                        return False
+        return True
+
+    def _build_rust_attached_data(
+        self, converter: Callable[[object], str]
+    ) -> Dict[str, object]:
+        """
+        Pack all decision trees into a single flat pre-order DFS Node array
+        with deduplicated pre-normalized impure leaf probabilities for Rust.
+        """
+        n_classes = self.meta_info['n_classes']
+        n_features = self.meta_info['n_features']
+
+        all_nodes = []
+        tree_offsets = []
+        impure_leaves = []
+        impure_leaves_map = {}
+        max_tree_len = 0
+
+        for est_data in self.model_data.get('estimators'):
+            lefts = est_data['lefts']
+            rights = est_data['rights']
+            thresholds = est_data['thresholds']
+            indices = est_data['indices']
+            classes = est_data['classes']
+
+            tree_start = len(all_nodes)
+            tree_offsets.append(tree_start)
+
+            # Iterative pre-order DFS so left child is always at rel_idx + 1.
+            stack = [(0, None)]
+            while stack:
+                src_idx, parent_abs = stack.pop()
+                rel_dst = len(all_nodes) - tree_start
+                if parent_abs is not None:
+                    kind, thr, feat, _ = all_nodes[parent_abs]
+                    all_nodes[parent_abs] = (kind, thr, feat, rel_dst)
+
+                if thresholds[src_idx] != -2.0:
+                    parent_pos = len(all_nodes)
+                    thr_f32 = self._floor_f32(thresholds[src_idx])
+                    all_nodes.append(('internal', thr_f32, indices[src_idx], 0))
+                    # Push right first so left is popped immediately next.
+                    stack.append((rights[src_idx], parent_pos))
+                    stack.append((lefts[src_idx], None))
+                else:
+                    counts = classes[src_idx]
+                    total = float(sum(counts))
+                    non_zero = [i for i, c in enumerate(counts) if c > 0]
+                    if total > 0.0 and len(non_zero) == 1:
+                        all_nodes.append(('pure', 0.0, None, non_zero[0]))
+                    else:
+                        if total == 0.0:
+                            probs = tuple(
+                                1.0 / n_classes for _ in range(n_classes)
+                            )
+                        else:
+                            probs = tuple(c / total for c in counts)
+                        leaf_idx = impure_leaves_map.get(probs)
+                        if leaf_idx is None:
+                            leaf_idx = len(impure_leaves)
+                            impure_leaves_map[probs] = leaf_idx
+                            impure_leaves.append(probs)
+                        all_nodes.append(('impure', 0.0, None, leaf_idx))
+
+            tree_len = len(all_nodes) - tree_start
+            if tree_len > max_tree_len:
+                max_tree_len = tree_len
+
+        all_pure = len(impure_leaves) == 0
+        fits_u16 = (
+            n_features < 65534
+            and max_tree_len <= 65535
+            and n_classes <= 65535
+            and len(impure_leaves) <= 65535
+        )
+        idx_type = 'u16' if fits_u16 else 'u32'
+
+        node_lines = []
+        for kind, thr, feat, right_or_leaf in all_nodes:
+            if kind == 'internal':
+                thr_str = self._format_rust_float(thr, 'f32', converter)
+                node_lines.append(
+                    '    Node({}, {}, {}),'.format(thr_str, feat, right_or_leaf)
+                )
+            elif kind == 'pure':
+                node_lines.append(
+                    '    Node(0.0_f32, LEAF_PURE, {}),'.format(right_or_leaf)
+                )
+            else:
+                node_lines.append(
+                    '    Node(0.0_f32, LEAF_IMPURE, {}),'.format(right_or_leaf)
+                )
+
+        leaf_lines = []
+        for probs in impure_leaves:
+            vals = ', '.join(
+                self._format_rust_float(p, 'f64', converter) for p in probs
+            )
+            leaf_lines.append('    [{}],'.format(vals))
+
+        return dict(
+            rust_idx_type=idx_type,
+            rust_all_pure=all_pure,
+            rust_n_nodes=len(all_nodes),
+            rust_nodes='\n'.join(node_lines),
+            rust_tree_offsets=', '.join(str(o) for o in tree_offsets),
+            rust_n_impure_leaves=len(impure_leaves),
+            rust_leaf_probas='\n'.join(leaf_lines),
+        )
+
+    def _create_rust_tree(
+        self,
+        converter: Callable[[object], str],
+        left_nodes: list,
+        right_nodes: list,
+        thresholds: list,
+        values: list,
+        features: list,
+        node: int,
+        depth: int,
+        all_pure: bool,
+    ) -> str:
+        """Render a single decision tree as optimized Rust if/else statements."""
+        ind = '    ' * depth
+        if thresholds[node] != -2.0:
+            thr = self._format_rust_float(
+                self._floor_f32(thresholds[node]), 'f32', converter
+            )
+            left_body = self._create_rust_tree(
+                converter, left_nodes, right_nodes, thresholds, values,
+                features, left_nodes[node], depth + 1, all_pure
+            )
+            right_node = right_nodes[node]
+            if thresholds[right_node] != -2.0:
+                right_branch = self._create_rust_tree(
+                    converter, left_nodes, right_nodes, thresholds, values,
+                    features, right_node, depth, all_pure
+                )
+                return (
+                    '{ind}if features[{feat}] <= {thr} {{\n'
+                    '{left_body}\n'
+                    '{ind}}} else {right_branch}'
+                ).format(
+                    ind=ind,
+                    feat=features[node],
+                    thr=thr,
+                    left_body=left_body,
+                    right_branch=right_branch.lstrip(),
+                )
+            right_body = self._create_rust_tree(
+                converter, left_nodes, right_nodes, thresholds, values,
+                features, right_node, depth + 1, all_pure
+            )
+            return (
+                '{ind}if features[{feat}] <= {thr} {{\n'
+                '{left_body}\n'
+                '{ind}}} else {{\n'
+                '{right_body}\n'
+                '{ind}}}'
+            ).format(
+                ind=ind,
+                feat=features[node],
+                thr=thr,
+                left_body=left_body,
+                right_body=right_body,
+            )
+
+        counts = values[node]
+        total = float(sum(counts))
+        n_classes = len(counts)
+        if all_pure:
+            cls_idx = next(i for i, c in enumerate(counts) if c > 0)
+            return '{ind}counts[{cls_idx}] += 1;'.format(
+                ind=ind, cls_idx=cls_idx
+            )
+
+        lines = []
+        if total == 0.0:
+            val_str = self._format_rust_float(1.0 / n_classes, 'f64', converter)
+            for i in range(n_classes):
+                lines.append(
+                    '{ind}probas[{i}] += {val};'.format(
+                        ind=ind, i=i, val=val_str
+                    )
+                )
+        else:
+            non_zero = [(i, c) for i, c in enumerate(counts) if c > 0]
+            if len(non_zero) == 1:
+                lines.append(
+                    '{ind}probas[{i}] += 1.0;'.format(
+                        ind=ind, i=non_zero[0][0]
+                    )
+                )
+            else:
+                for i, c in non_zero:
+                    val_str = self._format_rust_float(
+                        c / total, 'f64', converter
+                    )
+                    lines.append(
+                        '{ind}probas[{i}] += {val};'.format(
+                            ind=ind, i=i, val=val_str
+                        )
+                    )
+        return '\n'.join(lines)
+
     def _create_method(
         self,
         templates: Environment,
@@ -253,6 +524,7 @@ class RandomForestClassifier(EstimatorBase, EstimatorApiABC):
         method_index: str,
         class_name: str,
         model_data: dict,
+        rust_all_pure: bool = False,
     ):
         """
         Port a method for a single tree.
@@ -277,19 +549,32 @@ class RandomForestClassifier(EstimatorBase, EstimatorApiABC):
         out_tree : str
             The created method as string.
         """
-        tree = self._create_tree(
-            templates, language, converter, model_data.get('lefts'),
-            model_data.get('rights'), model_data.get('thresholds'),
-            model_data.get('classes'), model_data.get('indices'), 0, 1
-        )
+        if language == enum.Language.RUST.value.KEY:
+            tree = self._create_rust_tree(
+                converter, model_data.get('lefts'), model_data.get('rights'),
+                model_data.get('thresholds'), model_data.get('classes'),
+                model_data.get('indices'), 0, 1, rust_all_pure
+            )
+        else:
+            tree = self._create_tree(
+                templates, language, converter, model_data.get('lefts'),
+                model_data.get('rights'), model_data.get('thresholds'),
+                model_data.get('classes'), model_data.get('indices'), 0, 1
+            )
 
         tpl_tree = templates.get_template('combined.tree')
+        rust_inline_never = (
+            language == enum.Language.RUST.value.KEY
+            and len(model_data.get('thresholds', [])) > 31
+        )
         out_tree = tpl_tree.render(
             tree=tree,
             n_classes=self.meta_info.get('n_classes'),
             n_estimators=self.meta_info.get('n_estimators'),
             method_index=method_index,
-            class_name=class_name
+            class_name=class_name,
+            rust_all_pure=rust_all_pure,
+            rust_inline_never=rust_inline_never,
         )
         return out_tree
 

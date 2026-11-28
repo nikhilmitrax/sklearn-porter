@@ -8,9 +8,7 @@ from jinja2 import Environment
 from loguru import logger as L
 
 # scikit-learn
-from sklearn.tree import (
-    DecisionTreeClassifier as DecisionTreeClassifierClass,
-)
+from sklearn.tree import DecisionTreeClassifier as DecisionTreeClassifierClass
 
 # sklearn-porter
 from sklearn_porter import enums as enum

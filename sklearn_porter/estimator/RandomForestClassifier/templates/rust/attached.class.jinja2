@@ -1,0 +1,541 @@
+{% extends 'base.attached.class' %}
+
+{% block content %}
+#![allow(non_snake_case, non_camel_case_types, dead_code, unused_variables)]
+
+use std::convert::TryInto;
+
+const N_FEATURES: usize = {{ n_features }};
+const N_CLASSES: usize = {{ n_classes }};
+const N_ESTIMATORS: usize = {{ n_estimators }};
+
+type NodeIdx = {{ rust_idx_type }};
+const LEAF_PURE: NodeIdx = NodeIdx::MAX;
+{% if not rust_all_pure %}
+const LEAF_IMPURE: NodeIdx = NodeIdx::MAX - 1;
+{% endif %}
+
+{% if rust_idx_type == 'u16' %}
+#[repr(C, align(8))]
+{% else %}
+#[repr(C)]
+{% endif %}
+#[derive(Copy, Clone)]
+struct Node(f32, NodeIdx, NodeIdx); // (threshold, feature, right_or_leaf)
+
+static NODES: [Node; {{ rust_n_nodes }}] = [
+{{ rust_nodes }}
+];
+
+static TREE_OFFSETS: [usize; N_ESTIMATORS] = [{{ rust_tree_offsets }}];
+{% if not rust_all_pure %}
+
+static LEAF_PROBAS: [[f64; N_CLASSES]; {{ rust_n_impure_leaves }}] = [
+{{ rust_leaf_probas }}
+];
+{% endif %}
+
+pub struct {{ class_name }};
+
+impl {{ class_name }} {
+    pub const N_FEATURES: usize = N_FEATURES;
+    pub const N_CLASSES: usize = N_CLASSES;
+    pub const N_ESTIMATORS: usize = N_ESTIMATORS;
+
+    #[inline(always)]
+    fn find_max(nums: &[f64; N_CLASSES]) -> usize {
+        let mut idx = 0usize;
+        let mut best = nums[0];
+        let mut i = 1usize;
+        while i < N_CLASSES {
+            if nums[i] > best {
+                best = nums[i];
+                idx = i;
+            }
+            i += 1;
+        }
+        idx
+    }
+
+    {% if rust_all_pure %}
+    #[inline(always)]
+    fn find_max_u32(nums: &[u32; N_CLASSES]) -> usize {
+        let mut idx = 0usize;
+        let mut best = nums[0];
+        let mut i = 1usize;
+        while i < N_CLASSES {
+            if nums[i] > best {
+                best = nums[i];
+                idx = i;
+            }
+            i += 1;
+        }
+        idx
+    }
+
+    #[inline]
+    fn accumulate_counts_f32(features: &[f32; N_FEATURES]) -> [u32; N_CLASSES] {
+        let mut counts = [0_u32; N_CLASSES];
+        let nodes_base = NODES.as_ptr();
+        // SAFETY: All tree offsets, feature indices, child indices, and
+        // class indices are verified in-bounds at transpile time.
+        unsafe {
+            if N_ESTIMATORS < 6 {
+                for &offset in &TREE_OFFSETS {
+                    let base = nodes_base.add(offset);
+                    let mut idx: usize = 0;
+                    loop {
+                        let node = *base.add(idx);
+                        if node.1 == LEAF_PURE {
+                            *counts.get_unchecked_mut(node.2 as usize) += 1;
+                            break;
+                        }
+                        let val = *features.get_unchecked(node.1 as usize);
+                        idx = if val <= node.0 { idx + 1 } else { node.2 as usize };
+                    }
+                }
+                return counts;
+            }
+
+            // 6-way register-refill ILP traversal hides L1/L2 pointer-chasing latency.
+            let mut b0 = nodes_base.add(*TREE_OFFSETS.get_unchecked(0));
+            let mut b1 = nodes_base.add(*TREE_OFFSETS.get_unchecked(1));
+            let mut b2 = nodes_base.add(*TREE_OFFSETS.get_unchecked(2));
+            let mut b3 = nodes_base.add(*TREE_OFFSETS.get_unchecked(3));
+            let mut b4 = nodes_base.add(*TREE_OFFSETS.get_unchecked(4));
+            let mut b5 = nodes_base.add(*TREE_OFFSETS.get_unchecked(5));
+            let mut i0: usize = 0;
+            let mut i1: usize = 0;
+            let mut i2: usize = 0;
+            let mut i3: usize = 0;
+            let mut i4: usize = 0;
+            let mut i5: usize = 0;
+            let mut next_tree: usize = 6;
+            let finished: usize;
+
+            loop {
+                let n0 = *b0.add(i0);
+                if n0.1 == LEAF_PURE {
+                    *counts.get_unchecked_mut(n0.2 as usize) += 1;
+                    if next_tree < N_ESTIMATORS {
+                        b0 = nodes_base.add(*TREE_OFFSETS.get_unchecked(next_tree));
+                        i0 = 0;
+                        next_tree += 1;
+                    } else {
+                        finished = 0;
+                        break;
+                    }
+                } else {
+                    let v0 = *features.get_unchecked(n0.1 as usize);
+                    i0 = if v0 <= n0.0 { i0 + 1 } else { n0.2 as usize };
+                }
+
+                let n1 = *b1.add(i1);
+                if n1.1 == LEAF_PURE {
+                    *counts.get_unchecked_mut(n1.2 as usize) += 1;
+                    if next_tree < N_ESTIMATORS {
+                        b1 = nodes_base.add(*TREE_OFFSETS.get_unchecked(next_tree));
+                        i1 = 0;
+                        next_tree += 1;
+                    } else {
+                        finished = 1;
+                        break;
+                    }
+                } else {
+                    let v1 = *features.get_unchecked(n1.1 as usize);
+                    i1 = if v1 <= n1.0 { i1 + 1 } else { n1.2 as usize };
+                }
+
+                let n2 = *b2.add(i2);
+                if n2.1 == LEAF_PURE {
+                    *counts.get_unchecked_mut(n2.2 as usize) += 1;
+                    if next_tree < N_ESTIMATORS {
+                        b2 = nodes_base.add(*TREE_OFFSETS.get_unchecked(next_tree));
+                        i2 = 0;
+                        next_tree += 1;
+                    } else {
+                        finished = 2;
+                        break;
+                    }
+                } else {
+                    let v2 = *features.get_unchecked(n2.1 as usize);
+                    i2 = if v2 <= n2.0 { i2 + 1 } else { n2.2 as usize };
+                }
+
+                let n3 = *b3.add(i3);
+                if n3.1 == LEAF_PURE {
+                    *counts.get_unchecked_mut(n3.2 as usize) += 1;
+                    if next_tree < N_ESTIMATORS {
+                        b3 = nodes_base.add(*TREE_OFFSETS.get_unchecked(next_tree));
+                        i3 = 0;
+                        next_tree += 1;
+                    } else {
+                        finished = 3;
+                        break;
+                    }
+                } else {
+                    let v3 = *features.get_unchecked(n3.1 as usize);
+                    i3 = if v3 <= n3.0 { i3 + 1 } else { n3.2 as usize };
+                }
+
+                let n4 = *b4.add(i4);
+                if n4.1 == LEAF_PURE {
+                    *counts.get_unchecked_mut(n4.2 as usize) += 1;
+                    if next_tree < N_ESTIMATORS {
+                        b4 = nodes_base.add(*TREE_OFFSETS.get_unchecked(next_tree));
+                        i4 = 0;
+                        next_tree += 1;
+                    } else {
+                        finished = 4;
+                        break;
+                    }
+                } else {
+                    let v4 = *features.get_unchecked(n4.1 as usize);
+                    i4 = if v4 <= n4.0 { i4 + 1 } else { n4.2 as usize };
+                }
+
+                let n5 = *b5.add(i5);
+                if n5.1 == LEAF_PURE {
+                    *counts.get_unchecked_mut(n5.2 as usize) += 1;
+                    if next_tree < N_ESTIMATORS {
+                        b5 = nodes_base.add(*TREE_OFFSETS.get_unchecked(next_tree));
+                        i5 = 0;
+                        next_tree += 1;
+                    } else {
+                        finished = 5;
+                        break;
+                    }
+                } else {
+                    let v5 = *features.get_unchecked(n5.1 as usize);
+                    i5 = if v5 <= n5.0 { i5 + 1 } else { n5.2 as usize };
+                }
+            }
+
+            let rem = [(b0, i0), (b1, i1), (b2, i2), (b3, i3), (b4, i4), (b5, i5)];
+            let mut slot = 0usize;
+            while slot < 6 {
+                if slot != finished {
+                    let (b, mut idx) = rem[slot];
+                    loop {
+                        let node = *b.add(idx);
+                        if node.1 == LEAF_PURE {
+                            *counts.get_unchecked_mut(node.2 as usize) += 1;
+                            break;
+                        }
+                        let val = *features.get_unchecked(node.1 as usize);
+                        idx = if val <= node.0 { idx + 1 } else { node.2 as usize };
+                    }
+                }
+                slot += 1;
+            }
+        }
+        counts
+    }
+
+    #[inline]
+    pub fn predict_f32_array(&self, features: &[f32; N_FEATURES]) -> usize {
+        let counts = Self::accumulate_counts_f32(features);
+        Self::find_max_u32(&counts)
+    }
+
+    #[inline]
+    pub fn predict_proba_f32_array(&self, features: &[f32; N_FEATURES]) -> [f64; N_CLASSES] {
+        let counts = Self::accumulate_counts_f32(features);
+        let mut probas = [0.0_f64; N_CLASSES];
+        let n_est = N_ESTIMATORS as f64;
+        let mut c = 0usize;
+        while c < N_CLASSES {
+            probas[c] = (counts[c] as f64) / n_est;
+            c += 1;
+        }
+        probas
+    }
+    {% else %}
+    #[inline(always)]
+    unsafe fn add_leaf(node: Node, probas: &mut [f64; N_CLASSES]) {
+        if node.1 == LEAF_PURE {
+            *probas.get_unchecked_mut(node.2 as usize) += 1.0;
+        } else {
+            let leaf = LEAF_PROBAS.get_unchecked(node.2 as usize);
+            let mut c = 0usize;
+            while c < N_CLASSES {
+                *probas.get_unchecked_mut(c) += *leaf.get_unchecked(c);
+                c += 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn accumulate_probas_f32(features: &[f32; N_FEATURES]) -> [f64; N_CLASSES] {
+        let mut probas = [0.0_f64; N_CLASSES];
+        let nodes_base = NODES.as_ptr();
+        // SAFETY: All tree offsets, feature indices, child indices, class
+        // indices, and leaf table indices are verified in-bounds at transpile time.
+        unsafe {
+            if N_ESTIMATORS < 6 {
+                for &offset in &TREE_OFFSETS {
+                    let base = nodes_base.add(offset);
+                    let mut idx: usize = 0;
+                    loop {
+                        let node = *base.add(idx);
+                        if node.1 < LEAF_IMPURE {
+                            let val = *features.get_unchecked(node.1 as usize);
+                            idx = if val <= node.0 { idx + 1 } else { node.2 as usize };
+                        } else {
+                            Self::add_leaf(node, &mut probas);
+                            break;
+                        }
+                    }
+                }
+                return probas;
+            }
+
+            let mut b0 = nodes_base.add(*TREE_OFFSETS.get_unchecked(0));
+            let mut b1 = nodes_base.add(*TREE_OFFSETS.get_unchecked(1));
+            let mut b2 = nodes_base.add(*TREE_OFFSETS.get_unchecked(2));
+            let mut b3 = nodes_base.add(*TREE_OFFSETS.get_unchecked(3));
+            let mut b4 = nodes_base.add(*TREE_OFFSETS.get_unchecked(4));
+            let mut b5 = nodes_base.add(*TREE_OFFSETS.get_unchecked(5));
+            let mut i0: usize = 0;
+            let mut i1: usize = 0;
+            let mut i2: usize = 0;
+            let mut i3: usize = 0;
+            let mut i4: usize = 0;
+            let mut i5: usize = 0;
+            let mut next_tree: usize = 6;
+            let finished: usize;
+
+            loop {
+                let n0 = *b0.add(i0);
+                if n0.1 < LEAF_IMPURE {
+                    let v0 = *features.get_unchecked(n0.1 as usize);
+                    i0 = if v0 <= n0.0 { i0 + 1 } else { n0.2 as usize };
+                } else {
+                    Self::add_leaf(n0, &mut probas);
+                    if next_tree < N_ESTIMATORS {
+                        b0 = nodes_base.add(*TREE_OFFSETS.get_unchecked(next_tree));
+                        i0 = 0;
+                        next_tree += 1;
+                    } else {
+                        finished = 0;
+                        break;
+                    }
+                }
+
+                let n1 = *b1.add(i1);
+                if n1.1 < LEAF_IMPURE {
+                    let v1 = *features.get_unchecked(n1.1 as usize);
+                    i1 = if v1 <= n1.0 { i1 + 1 } else { n1.2 as usize };
+                } else {
+                    Self::add_leaf(n1, &mut probas);
+                    if next_tree < N_ESTIMATORS {
+                        b1 = nodes_base.add(*TREE_OFFSETS.get_unchecked(next_tree));
+                        i1 = 0;
+                        next_tree += 1;
+                    } else {
+                        finished = 1;
+                        break;
+                    }
+                }
+
+                let n2 = *b2.add(i2);
+                if n2.1 < LEAF_IMPURE {
+                    let v2 = *features.get_unchecked(n2.1 as usize);
+                    i2 = if v2 <= n2.0 { i2 + 1 } else { n2.2 as usize };
+                } else {
+                    Self::add_leaf(n2, &mut probas);
+                    if next_tree < N_ESTIMATORS {
+                        b2 = nodes_base.add(*TREE_OFFSETS.get_unchecked(next_tree));
+                        i2 = 0;
+                        next_tree += 1;
+                    } else {
+                        finished = 2;
+                        break;
+                    }
+                }
+
+                let n3 = *b3.add(i3);
+                if n3.1 < LEAF_IMPURE {
+                    let v3 = *features.get_unchecked(n3.1 as usize);
+                    i3 = if v3 <= n3.0 { i3 + 1 } else { n3.2 as usize };
+                } else {
+                    Self::add_leaf(n3, &mut probas);
+                    if next_tree < N_ESTIMATORS {
+                        b3 = nodes_base.add(*TREE_OFFSETS.get_unchecked(next_tree));
+                        i3 = 0;
+                        next_tree += 1;
+                    } else {
+                        finished = 3;
+                        break;
+                    }
+                }
+
+                let n4 = *b4.add(i4);
+                if n4.1 < LEAF_IMPURE {
+                    let v4 = *features.get_unchecked(n4.1 as usize);
+                    i4 = if v4 <= n4.0 { i4 + 1 } else { n4.2 as usize };
+                } else {
+                    Self::add_leaf(n4, &mut probas);
+                    if next_tree < N_ESTIMATORS {
+                        b4 = nodes_base.add(*TREE_OFFSETS.get_unchecked(next_tree));
+                        i4 = 0;
+                        next_tree += 1;
+                    } else {
+                        finished = 4;
+                        break;
+                    }
+                }
+
+                let n5 = *b5.add(i5);
+                if n5.1 < LEAF_IMPURE {
+                    let v5 = *features.get_unchecked(n5.1 as usize);
+                    i5 = if v5 <= n5.0 { i5 + 1 } else { n5.2 as usize };
+                } else {
+                    Self::add_leaf(n5, &mut probas);
+                    if next_tree < N_ESTIMATORS {
+                        b5 = nodes_base.add(*TREE_OFFSETS.get_unchecked(next_tree));
+                        i5 = 0;
+                        next_tree += 1;
+                    } else {
+                        finished = 5;
+                        break;
+                    }
+                }
+            }
+
+            let rem = [(b0, i0), (b1, i1), (b2, i2), (b3, i3), (b4, i4), (b5, i5)];
+            let mut slot = 0usize;
+            while slot < 6 {
+                if slot != finished {
+                    let (b, mut idx) = rem[slot];
+                    loop {
+                        let node = *b.add(idx);
+                        if node.1 < LEAF_IMPURE {
+                            let val = *features.get_unchecked(node.1 as usize);
+                            idx = if val <= node.0 { idx + 1 } else { node.2 as usize };
+                        } else {
+                            Self::add_leaf(node, &mut probas);
+                            break;
+                        }
+                    }
+                }
+                slot += 1;
+            }
+        }
+        probas
+    }
+
+    #[inline]
+    pub fn predict_f32_array(&self, features: &[f32; N_FEATURES]) -> usize {
+        let probas = Self::accumulate_probas_f32(features);
+        Self::find_max(&probas)
+    }
+
+    #[inline]
+    pub fn predict_proba_f32_array(&self, features: &[f32; N_FEATURES]) -> [f64; N_CLASSES] {
+        let mut probas = Self::accumulate_probas_f32(features);
+        let n_est = N_ESTIMATORS as f64;
+        let mut c = 0usize;
+        while c < N_CLASSES {
+            probas[c] /= n_est;
+            c += 1;
+        }
+        probas
+    }
+    {% endif %}
+
+    #[inline]
+    pub fn predict_f32(&self, features: &[f32]) -> usize {
+        assert!(
+            features.len() >= N_FEATURES,
+            "Expected at least {} features, got {}",
+            N_FEATURES,
+            features.len()
+        );
+        let x: &[f32; N_FEATURES] = features[..N_FEATURES].try_into().unwrap();
+        self.predict_f32_array(x)
+    }
+
+    #[inline]
+    pub fn predict_proba_f32(&self, features: &[f32]) -> [f64; N_CLASSES] {
+        assert!(
+            features.len() >= N_FEATURES,
+            "Expected at least {} features, got {}",
+            N_FEATURES,
+            features.len()
+        );
+        let x: &[f32; N_FEATURES] = features[..N_FEATURES].try_into().unwrap();
+        self.predict_proba_f32_array(x)
+    }
+
+    #[inline]
+    pub fn predict(&self, features: &[f64]) -> usize {
+        assert!(
+            features.len() >= N_FEATURES,
+            "Expected at least {} features, got {}",
+            N_FEATURES,
+            features.len()
+        );
+        let mut x = [0.0_f32; N_FEATURES];
+        let mut i = 0usize;
+        while i < N_FEATURES {
+            x[i] = features[i] as f32;
+            i += 1;
+        }
+        self.predict_f32_array(&x)
+    }
+
+    #[inline]
+    pub fn predict_proba(&self, features: &[f64]) -> [f64; N_CLASSES] {
+        assert!(
+            features.len() >= N_FEATURES,
+            "Expected at least {} features, got {}",
+            N_FEATURES,
+            features.len()
+        );
+        let mut x = [0.0_f32; N_FEATURES];
+        let mut i = 0usize;
+        while i < N_FEATURES {
+            x[i] = features[i] as f32;
+            i += 1;
+        }
+        self.predict_proba_f32_array(&x)
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.len() != N_FEATURES {
+        eprintln!("You have to pass {} features.", N_FEATURES);
+        std::process::exit(1);
+    }
+
+    let mut features = [0.0_f32; N_FEATURES];
+    for (i, arg) in args.iter().enumerate() {
+        features[i] = arg.parse::<f64>().expect("Invalid feature value") as f32;
+    }
+
+    let clf = {{ class_name }};
+    let probabilities = clf.predict_proba_f32_array(&features);
+    let prediction = {{ class_name }}::find_max(&probabilities);
+
+    {% if is_test or to_json %}
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(64 + N_CLASSES * 24);
+    let _ = write!(out, {% raw %}"{{\"predict\": {}, \"predict_proba\": ["{% endraw %}, prediction);
+    for (i, &p) in probabilities.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{}", p);
+    }
+    out.push_str("]}");
+    println!("{}", out);
+    {% else %}
+    println!("Predicted class: #{}", prediction);
+    for (i, &p) in probabilities.iter().enumerate() {
+        println!("Probability of class #{}: {:.6}", i, p);
+    }
+    {% endif %}
+}
+{% endblock %}

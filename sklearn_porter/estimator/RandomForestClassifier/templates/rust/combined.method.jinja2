@@ -1,0 +1,142 @@
+{{ methods }}
+
+#[inline(always)]
+fn find_max(nums: &[f64; N_CLASSES]) -> usize {
+    let mut idx = 0usize;
+    let mut best = nums[0];
+    let mut i = 1usize;
+    while i < N_CLASSES {
+        if nums[i] > best {
+            best = nums[i];
+            idx = i;
+        }
+        i += 1;
+    }
+    idx
+}
+
+{% if rust_all_pure %}
+#[inline(always)]
+fn find_max_u32(nums: &[u32; N_CLASSES]) -> usize {
+    let mut idx = 0usize;
+    let mut best = nums[0];
+    let mut i = 1usize;
+    while i < N_CLASSES {
+        if nums[i] > best {
+            best = nums[i];
+            idx = i;
+        }
+        i += 1;
+    }
+    idx
+}
+
+#[inline]
+fn accumulate_counts_f32(features: &[f32; N_FEATURES]) -> [u32; N_CLASSES] {
+    let mut counts = [0_u32; N_CLASSES];
+    {{ method_calls }}
+    counts
+}
+
+#[inline]
+pub fn predict_f32_array(&self, features: &[f32; N_FEATURES]) -> usize {
+    let counts = Self::accumulate_counts_f32(features);
+    Self::find_max_u32(&counts)
+}
+
+#[inline]
+pub fn predict_proba_f32_array(&self, features: &[f32; N_FEATURES]) -> [f64; N_CLASSES] {
+    let counts = Self::accumulate_counts_f32(features);
+    let mut probas = [0.0_f64; N_CLASSES];
+    let n_est = N_ESTIMATORS as f64;
+    let mut c = 0usize;
+    while c < N_CLASSES {
+        probas[c] = (counts[c] as f64) / n_est;
+        c += 1;
+    }
+    probas
+}
+{% else %}
+#[inline]
+fn accumulate_probas_f32(features: &[f32; N_FEATURES]) -> [f64; N_CLASSES] {
+    let mut probas = [0.0_f64; N_CLASSES];
+    {{ method_calls }}
+    probas
+}
+
+#[inline]
+pub fn predict_f32_array(&self, features: &[f32; N_FEATURES]) -> usize {
+    let probas = Self::accumulate_probas_f32(features);
+    Self::find_max(&probas)
+}
+
+#[inline]
+pub fn predict_proba_f32_array(&self, features: &[f32; N_FEATURES]) -> [f64; N_CLASSES] {
+    let mut probas = Self::accumulate_probas_f32(features);
+    let n_est = N_ESTIMATORS as f64;
+    let mut c = 0usize;
+    while c < N_CLASSES {
+        probas[c] /= n_est;
+        c += 1;
+    }
+    probas
+}
+{% endif %}
+
+#[inline]
+pub fn predict_f32(&self, features: &[f32]) -> usize {
+    assert!(
+        features.len() >= N_FEATURES,
+        "Expected at least {} features, got {}",
+        N_FEATURES,
+        features.len()
+    );
+    let x: &[f32; N_FEATURES] = features[..N_FEATURES].try_into().unwrap();
+    self.predict_f32_array(x)
+}
+
+#[inline]
+pub fn predict_proba_f32(&self, features: &[f32]) -> [f64; N_CLASSES] {
+    assert!(
+        features.len() >= N_FEATURES,
+        "Expected at least {} features, got {}",
+        N_FEATURES,
+        features.len()
+    );
+    let x: &[f32; N_FEATURES] = features[..N_FEATURES].try_into().unwrap();
+    self.predict_proba_f32_array(x)
+}
+
+#[inline]
+pub fn {{ method_name }}(&self, features: &[f64]) -> usize {
+    assert!(
+        features.len() >= N_FEATURES,
+        "Expected at least {} features, got {}",
+        N_FEATURES,
+        features.len()
+    );
+    let mut x = [0.0_f32; N_FEATURES];
+    let mut i = 0usize;
+    while i < N_FEATURES {
+        x[i] = features[i] as f32;
+        i += 1;
+    }
+    self.predict_f32_array(&x)
+}
+
+#[inline]
+pub fn predict_proba(&self, features: &[f64]) -> [f64; N_CLASSES] {
+    assert!(
+        features.len() >= N_FEATURES,
+        "Expected at least {} features, got {}",
+        N_FEATURES,
+        features.len()
+    );
+    let mut x = [0.0_f32; N_FEATURES];
+    let mut i = 0usize;
+    while i < N_FEATURES {
+        x[i] = features[i] as f32;
+        i += 1;
+    }
+    self.predict_proba_f32_array(&x)
+}

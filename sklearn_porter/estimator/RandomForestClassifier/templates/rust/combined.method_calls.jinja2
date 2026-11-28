@@ -1,0 +1,5 @@
+{% if rust_all_pure %}
+Self::tree_{{ method_index }}(features, &mut counts);
+{% else %}
+Self::tree_{{ method_index }}(features, &mut probas);
+{% endif %}

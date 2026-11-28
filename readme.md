@@ -20,7 +20,7 @@ This table gives an overview over all supported combinations of estimators, prog
 <table>
   <tr>
     <th rowspan="2"></th>
-    <th colspan="18">Programming language</th>
+    <th colspan="21">Programming language</th>
   </tr>
   <tr align="center">
     <th colspan="3">C</th>
@@ -29,6 +29,7 @@ This table gives an overview over all supported combinations of estimators, prog
     <th colspan="3">JS</th>
     <th colspan="3">PHP</th>
     <th colspan="3">Ruby</th>
+    <th colspan="3">Rust</th>
   </tr>
   <tr align="center">
     <td align="left">
@@ -52,6 +53,9 @@ This table gives an overview over all supported combinations of estimators, prog
     <td>✓</td>
     <td>✓</td>
     <td>×</td>
+    <td></td>
+    <td></td>
+    <td></td>
   </tr>
   <tr align="center">
     <td align="left">
@@ -75,6 +79,9 @@ This table gives an overview over all supported combinations of estimators, prog
     <td>✓</td>
     <td>✓</td>
     <td>×</td>
+    <td></td>
+    <td></td>
+    <td></td>
   </tr>
   <tr align="center">
     <td align="left">
@@ -98,6 +105,9 @@ This table gives an overview over all supported combinations of estimators, prog
     <td>✓</td>
     <td>✓</td>
     <td>×</td>
+    <td></td>
+    <td></td>
+    <td></td>
   </tr>
   <tr align="center">
     <td align="left">
@@ -121,6 +131,9 @@ This table gives an overview over all supported combinations of estimators, prog
     <td>✓ᴾ</td>
     <td>✓ᴾ</td>
     <td>✓ᴾ</td>
+    <td></td>
+    <td></td>
+    <td></td>
   </tr>
   <tr align="center">
     <td align="left">
@@ -128,10 +141,10 @@ This table gives an overview over all supported combinations of estimators, prog
     </td>
     <td></td>
     <td></td>
-    <td></td>
-    <td>×</td>
     <td>✓ᴾ</td>
     <td>×</td>
+    <td>✓ᴾ</td>
+    <td>×</td>
     <td>×</td>
     <td>✓ᴾ</td>
     <td>✓ᴾ</td>
@@ -144,6 +157,9 @@ This table gives an overview over all supported combinations of estimators, prog
     <td></td>
     <td></td>
     <td></td>
+    <td>✓ᴾ</td>
+    <td>✓ᴾ</td>
+    <td>✓ᴾ</td>
   </tr>
   <tr align="center">
     <td align="left">
@@ -151,10 +167,10 @@ This table gives an overview over all supported combinations of estimators, prog
     </td>
     <td></td>
     <td></td>
-    <td></td>
-    <td>×</td>
     <td>✓ᴾ</td>
     <td>×</td>
+    <td>✓ᴾ</td>
+    <td>×</td>
     <td>×</td>
     <td>✓ᴾ</td>
     <td>✓ᴾ</td>
@@ -167,6 +183,9 @@ This table gives an overview over all supported combinations of estimators, prog
     <td></td>
     <td></td>
     <td></td>
+    <td>✓ᴾ</td>
+    <td>✓ᴾ</td>
+    <td>✓ᴾ</td>
   </tr>
   <tr align="center">
     <td align="left">
@@ -184,6 +203,9 @@ This table gives an overview over all supported combinations of estimators, prog
     <td>✓ᴾ</td>
     <td>✓ᴾ</td>
     <td>✓ᴾ</td>
+    <td></td>
+    <td></td>
+    <td></td>
     <td></td>
     <td></td>
     <td></td>
@@ -213,6 +235,9 @@ This table gives an overview over all supported combinations of estimators, prog
     <td>✓ᴾ</td>
     <td>✓ᴾ</td>
     <td>×</td>
+    <td></td>
+    <td></td>
+    <td></td>
   </tr>
   <tr align="center">
     <td align="left">
@@ -230,6 +255,9 @@ This table gives an overview over all supported combinations of estimators, prog
     <td>✓ᴾ</td>
     <td>✓ᴾ</td>
     <td>×</td>
+    <td></td>
+    <td></td>
+    <td></td>
     <td></td>
     <td></td>
     <td></td>
@@ -259,6 +287,9 @@ This table gives an overview over all supported combinations of estimators, prog
     <td></td>
     <td></td>
     <td></td>
+    <td></td>
+    <td></td>
+    <td></td>
   </tr>
   <tr align="center">
     <td align="left">
@@ -276,6 +307,9 @@ This table gives an overview over all supported combinations of estimators, prog
     <td>✓ᴾ</td>
     <td>✓ᴾ</td>
     <td>×</td>
+    <td></td>
+    <td></td>
+    <td></td>
     <td></td>
     <td></td>
     <td></td>
@@ -305,6 +339,9 @@ This table gives an overview over all supported combinations of estimators, prog
     <td></td>
     <td></td>
     <td></td>
+    <td></td>
+    <td></td>
+    <td></td>
   </tr>
   <tr align="center">
     <td rowspan="2"></td>
@@ -326,9 +363,12 @@ This table gives an overview over all supported combinations of estimators, prog
     <td>ᴀ</td>
     <td>ᴇ</td>
     <td>ᴄ</td>
+    <td>ᴀ</td>
+    <td>ᴇ</td>
+    <td>ᴄ</td>
   </tr>
   <tr>
-    <th colspan="18">Template</th>
+    <th colspan="21">Template</th>
   </tr>
 </table>
 
