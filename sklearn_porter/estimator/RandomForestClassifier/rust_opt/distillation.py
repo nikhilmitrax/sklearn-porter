@@ -428,7 +428,23 @@ def _fit_oblivious_ensemble(
     track_val = (X_val is not None and y_val_teacher is not None and len(X_val) > 0)
     if track_val:
         X_v = np.asarray(X_val, dtype=np.float32)
-        y_v = np.asarray(y_val_teacher, dtype=np.int64)
+        y_v_raw = np.asarray(y_val_teacher)
+        if teacher is not None and hasattr(teacher, 'classes_'):
+            classes = np.asarray(teacher.classes_)
+            if (
+                y_v_raw.dtype.kind not in ('i', 'u')
+                or not np.array_equal(classes, np.arange(len(classes)))
+            ):
+                cls_to_idx = {c: i for i, c in enumerate(classes.tolist())}
+                raw_list = y_v_raw.tolist()
+                if all(v in cls_to_idx for v in raw_list):
+                    y_v = np.array([cls_to_idx[v] for v in raw_list], dtype=np.int64)
+                else:
+                    y_v = np.asarray(y_v_raw, dtype=np.int64)
+            else:
+                y_v = y_v_raw.astype(np.int64)
+        else:
+            y_v = np.asarray(y_v_raw, dtype=np.int64)
         F_val = (
             np.full(len(X_v), float(init_logits[0]), dtype=np.float64)
             if is_binary
@@ -1138,7 +1154,7 @@ def generate_distilled_auto(
     seed = int(opts.get('seed', 42))
     n_samples = int(opts.get('n_samples', 12000))
     X_tr = np.asarray(calibration_data, dtype=np.float32)
-    y_teacher = estimator.predict(X_tr)
+    y_teacher = np.argmax(estimator.predict_proba(X_tr), axis=1).astype(np.int64)
 
     # Internal 80/20 split of calibration_data (strictly no test leakage):
     use_tree = False

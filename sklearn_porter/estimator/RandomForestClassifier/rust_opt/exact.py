@@ -85,6 +85,26 @@ def _bitmask_clear_range(start: int, end: int, width: int) -> int:
     return full ^ clear
 
 
+def _has_shared_nodes(estimators_data: List[Dict]) -> bool:
+    """Return True if any reachable node has in-degree > 1 (a DAG with shared children)."""
+    for est in estimators_data:
+        lefts = est['lefts']
+        rights = est['rights']
+        if not lefts:
+            continue
+        visited = {0}
+        stack = [0]
+        while stack:
+            u = stack.pop()
+            for child in (int(lefts[u]), int(rights[u])):
+                if child >= 0:
+                    if child in visited:
+                        return True
+                    visited.add(child)
+                    stack.append(child)
+    return False
+
+
 def can_use_quickscorer(
     estimators_data: List[Dict],
     n_classes: int,
@@ -93,6 +113,8 @@ def can_use_quickscorer(
     """Check whether a forest is eligible for Fused Cumulative-Bucket SIMD QuickScorer."""
     if not estimators_data:
         return False, 'Forest has no trees.'
+    if _has_shared_nodes(estimators_data):
+        return False, 'QuickScorer requires tree-structured estimators (DAGs with shared nodes are not supported).'
     if n_classes < 2 or n_classes > 4:
         return False, 'QuickScorer SIMD LSB decoding requires 2 <= n_classes <= 4.'
     if not _is_all_pure(estimators_data):
@@ -594,6 +616,8 @@ def can_use_eytzinger(
     """Check whether Hot-Root Eytzinger + Exact Early Exit applies."""
     if not estimators_data:
         return False, 'Forest has no trees.'
+    if _has_shared_nodes(estimators_data):
+        return False, 'Hot-Root Eytzinger requires tree-structured estimators (DAGs with shared nodes are not supported).'
     if not _is_all_pure(estimators_data):
         return False, 'Hot-Root Eytzinger currently requires all-pure leaves.'
     if n_features >= 65534:

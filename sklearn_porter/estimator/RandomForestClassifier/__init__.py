@@ -113,6 +113,7 @@ class RandomForestClassifier(EstimatorBase, EstimatorApiABC):
                     indices=tree.feature.tolist()
                 )
             )
+        self._is_compiled_forest = False
         L.info('Model data (keys): {}'.format(self.model_data.keys()))
         L.opt(lazy=True).debug('Model data: {}'.format(self.model_data))
 
@@ -132,6 +133,7 @@ class RandomForestClassifier(EstimatorBase, EstimatorApiABC):
             n_features=obj.n_features,
         )
         obj.model_data = dict(estimators=fdag.to_porter_forest_dicts())
+        obj._is_compiled_forest = True
         return obj
 
     def port(
@@ -204,6 +206,7 @@ class RandomForestClassifier(EstimatorBase, EstimatorApiABC):
                 calibration_data=calibration_data,
                 target_fidelity=target_fidelity,
                 optimization_kwargs=optimization_kwargs,
+                is_compiled_forest=bool(getattr(self, '_is_compiled_forest', False)),
             )
             if optimized is not None:
                 return optimized
@@ -359,9 +362,15 @@ class RandomForestClassifier(EstimatorBase, EstimatorApiABC):
         self, converter: Callable[[object], str]
     ) -> Dict[str, object]:
         """
-        Pack all decision trees into a single flat pre-order DFS Node array
+        Pack all decision trees (or compiled BaDAGs) into a single flat Node array
         with deduplicated pre-normalized impure leaf probabilities for Rust.
         """
+        from sklearn_porter.estimator.RandomForestClassifier.rust_opt.exact import (
+            _has_shared_nodes,
+        )
+
+        estimators = self.model_data.get('estimators')
+        is_dag = _has_shared_nodes(estimators)
         n_classes = self.meta_info['n_classes']
         n_features = self.meta_info['n_features']
 
@@ -371,7 +380,7 @@ class RandomForestClassifier(EstimatorBase, EstimatorApiABC):
         impure_leaves_map = {}
         max_tree_len = 0
 
-        for est_data in self.model_data.get('estimators'):
+        for est_data in estimators:
             lefts = est_data['lefts']
             rights = est_data['rights']
             thresholds = est_data['thresholds']
@@ -381,41 +390,69 @@ class RandomForestClassifier(EstimatorBase, EstimatorApiABC):
             tree_start = len(all_nodes)
             tree_offsets.append(tree_start)
 
-            # Iterative pre-order DFS so left child is always at rel_idx + 1.
-            stack = [(0, None)]
-            while stack:
-                src_idx, parent_abs = stack.pop()
-                rel_dst = len(all_nodes) - tree_start
-                if parent_abs is not None:
-                    kind, thr, feat, _ = all_nodes[parent_abs]
-                    all_nodes[parent_abs] = (kind, thr, feat, rel_dst)
-
-                if thresholds[src_idx] != -2.0:
-                    parent_pos = len(all_nodes)
-                    thr_f32 = self._floor_f32(thresholds[src_idx])
-                    all_nodes.append(('internal', thr_f32, indices[src_idx], 0))
-                    # Push right first so left is popped immediately next.
-                    stack.append((rights[src_idx], parent_pos))
-                    stack.append((lefts[src_idx], None))
-                else:
-                    counts = classes[src_idx]
-                    total = float(sum(counts))
-                    non_zero = [i for i, c in enumerate(counts) if c > 0]
-                    if total > 0.0 and len(non_zero) == 1:
-                        all_nodes.append(('pure', 0.0, None, non_zero[0]))
+            if is_dag:
+                # Pack DAG directly in O(n_nodes) preserving shared children.
+                for u in range(len(thresholds)):
+                    if thresholds[u] != -2.0:
+                        thr_f32 = self._floor_f32(thresholds[u])
+                        all_nodes.append(
+                            ('internal', thr_f32, indices[u], int(rights[u]), int(lefts[u]))
+                        )
                     else:
-                        if total == 0.0:
-                            probs = tuple(
-                                1.0 / n_classes for _ in range(n_classes)
-                            )
+                        counts = classes[u]
+                        total = float(sum(counts))
+                        non_zero = [i for i, c in enumerate(counts) if c > 0]
+                        if total > 0.0 and len(non_zero) == 1:
+                            all_nodes.append(('pure', 0.0, None, non_zero[0], 0))
                         else:
-                            probs = tuple(c / total for c in counts)
-                        leaf_idx = impure_leaves_map.get(probs)
-                        if leaf_idx is None:
-                            leaf_idx = len(impure_leaves)
-                            impure_leaves_map[probs] = leaf_idx
-                            impure_leaves.append(probs)
-                        all_nodes.append(('impure', 0.0, None, leaf_idx))
+                            if total == 0.0:
+                                probs = tuple(
+                                    1.0 / n_classes for _ in range(n_classes)
+                                )
+                            else:
+                                probs = tuple(c / total for c in counts)
+                            leaf_idx = impure_leaves_map.get(probs)
+                            if leaf_idx is None:
+                                leaf_idx = len(impure_leaves)
+                                impure_leaves_map[probs] = leaf_idx
+                                impure_leaves.append(probs)
+                            all_nodes.append(('impure', 0.0, None, leaf_idx, 0))
+            else:
+                # Iterative pre-order DFS so left child is always at rel_idx + 1.
+                stack = [(0, None)]
+                while stack:
+                    src_idx, parent_abs = stack.pop()
+                    rel_dst = len(all_nodes) - tree_start
+                    if parent_abs is not None:
+                        kind, thr, feat, _, _ = all_nodes[parent_abs]
+                        all_nodes[parent_abs] = (kind, thr, feat, rel_dst, 0)
+
+                    if thresholds[src_idx] != -2.0:
+                        parent_pos = len(all_nodes)
+                        thr_f32 = self._floor_f32(thresholds[src_idx])
+                        all_nodes.append(('internal', thr_f32, indices[src_idx], 0, 0))
+                        # Push right first so left is popped immediately next.
+                        stack.append((rights[src_idx], parent_pos))
+                        stack.append((lefts[src_idx], None))
+                    else:
+                        counts = classes[src_idx]
+                        total = float(sum(counts))
+                        non_zero = [i for i, c in enumerate(counts) if c > 0]
+                        if total > 0.0 and len(non_zero) == 1:
+                            all_nodes.append(('pure', 0.0, None, non_zero[0], 0))
+                        else:
+                            if total == 0.0:
+                                probs = tuple(
+                                    1.0 / n_classes for _ in range(n_classes)
+                                )
+                            else:
+                                probs = tuple(c / total for c in counts)
+                            leaf_idx = impure_leaves_map.get(probs)
+                            if leaf_idx is None:
+                                leaf_idx = len(impure_leaves)
+                                impure_leaves_map[probs] = leaf_idx
+                                impure_leaves.append(probs)
+                            all_nodes.append(('impure', 0.0, None, leaf_idx, 0))
 
             tree_len = len(all_nodes) - tree_start
             if tree_len > max_tree_len:
@@ -431,20 +468,37 @@ class RandomForestClassifier(EstimatorBase, EstimatorApiABC):
         idx_type = 'u16' if fits_u16 else 'u32'
 
         node_lines = []
-        for kind, thr, feat, right_or_leaf in all_nodes:
-            if kind == 'internal':
-                thr_str = self._format_rust_float(thr, 'f32', converter)
-                node_lines.append(
-                    '    Node({}, {}, {}),'.format(thr_str, feat, right_or_leaf)
-                )
-            elif kind == 'pure':
-                node_lines.append(
-                    '    Node(0.0_f32, LEAF_PURE, {}),'.format(right_or_leaf)
-                )
+        for kind, thr, feat, right_or_leaf, left_child in all_nodes:
+            if is_dag:
+                if kind == 'internal':
+                    thr_str = self._format_rust_float(thr, 'f32', converter)
+                    node_lines.append(
+                        '    Node({}, {}, {}, {}),'.format(
+                            thr_str, feat, right_or_leaf, left_child
+                        )
+                    )
+                elif kind == 'pure':
+                    node_lines.append(
+                        '    Node(0.0_f32, LEAF_PURE, {}, 0),'.format(right_or_leaf)
+                    )
+                else:
+                    node_lines.append(
+                        '    Node(0.0_f32, LEAF_IMPURE, {}, 0),'.format(right_or_leaf)
+                    )
             else:
-                node_lines.append(
-                    '    Node(0.0_f32, LEAF_IMPURE, {}),'.format(right_or_leaf)
-                )
+                if kind == 'internal':
+                    thr_str = self._format_rust_float(thr, 'f32', converter)
+                    node_lines.append(
+                        '    Node({}, {}, {}),'.format(thr_str, feat, right_or_leaf)
+                    )
+                elif kind == 'pure':
+                    node_lines.append(
+                        '    Node(0.0_f32, LEAF_PURE, {}),'.format(right_or_leaf)
+                    )
+                else:
+                    node_lines.append(
+                        '    Node(0.0_f32, LEAF_IMPURE, {}),'.format(right_or_leaf)
+                    )
 
         leaf_lines = []
         for probs in impure_leaves:
@@ -454,6 +508,7 @@ class RandomForestClassifier(EstimatorBase, EstimatorApiABC):
             leaf_lines.append('    [{}],'.format(vals))
 
         return dict(
+            rust_is_dag=is_dag,
             rust_idx_type=idx_type,
             rust_all_pure=all_pure,
             rust_n_nodes=len(all_nodes),
@@ -558,6 +613,50 @@ class RandomForestClassifier(EstimatorBase, EstimatorApiABC):
                     )
         return '\n'.join(lines)
 
+    def _create_rust_dag(
+        self,
+        converter: Callable[[object], str],
+        left_nodes: list,
+        right_nodes: list,
+        thresholds: list,
+        values: list,
+        features: list,
+        all_pure: bool,
+    ) -> str:
+        """Render a DAG with shared children as an O(n_nodes) Rust match loop."""
+        lines = [
+            '    let mut node: usize = 0;',
+            '    loop {',
+            '        match node {',
+        ]
+        for u in range(len(thresholds)):
+            if thresholds[u] != -2.0:
+                thr = self._format_rust_float(
+                    self._floor_f32(thresholds[u]), 'f32', converter
+                )
+                lines.append(
+                    '            {u} => node = if features[{feat}] <= {thr} {{ {l} }} else {{ {r} }},'.format(
+                        u=u,
+                        feat=int(features[u]),
+                        thr=thr,
+                        l=int(left_nodes[u]),
+                        r=int(right_nodes[u]),
+                    )
+                )
+            else:
+                leaf_body = self._create_rust_tree(
+                    converter, left_nodes, right_nodes, thresholds, values,
+                    features, u, 4, all_pure
+                )
+                lines.append('            {} => {{'.format(u))
+                lines.append(leaf_body)
+                lines.append('                break;')
+                lines.append('            }')
+        lines.append('            _ => unreachable!(),')
+        lines.append('        }')
+        lines.append('    }')
+        return '\n'.join(lines)
+
     def _create_method(
         self,
         templates: Environment,
@@ -592,11 +691,22 @@ class RandomForestClassifier(EstimatorBase, EstimatorApiABC):
             The created method as string.
         """
         if language == enum.Language.RUST.value.KEY:
-            tree = self._create_rust_tree(
-                converter, model_data.get('lefts'), model_data.get('rights'),
-                model_data.get('thresholds'), model_data.get('classes'),
-                model_data.get('indices'), 0, 1, rust_all_pure
+            from sklearn_porter.estimator.RandomForestClassifier.rust_opt.exact import (
+                _has_shared_nodes,
             )
+
+            if _has_shared_nodes([model_data]):
+                tree = self._create_rust_dag(
+                    converter, model_data.get('lefts'), model_data.get('rights'),
+                    model_data.get('thresholds'), model_data.get('classes'),
+                    model_data.get('indices'), rust_all_pure
+                )
+            else:
+                tree = self._create_rust_tree(
+                    converter, model_data.get('lefts'), model_data.get('rights'),
+                    model_data.get('thresholds'), model_data.get('classes'),
+                    model_data.get('indices'), 0, 1, rust_all_pure
+                )
         else:
             tree = self._create_tree(
                 templates, language, converter, model_data.get('lefts'),

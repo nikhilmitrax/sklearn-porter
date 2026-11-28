@@ -58,6 +58,11 @@ class DecisionTreeClassifier(EstimatorBase, EstimatorApiABC):
             enum.Template.COMBINED: enum.ALL_METHODS,
             enum.Template.EXPORTED: enum.ALL_METHODS,
         },
+        enum.Language.RUST: {
+            enum.Template.ATTACHED: enum.ALL_METHODS,
+            enum.Template.COMBINED: enum.ALL_METHODS,
+            enum.Template.EXPORTED: enum.ALL_METHODS,
+        },
     }
 
     estimator = None  # type: DecisionTreeClassifierClass
@@ -179,6 +184,13 @@ class DecisionTreeClassifier(EstimatorBase, EstimatorApiABC):
         # Make 'packed' variant (8-byte cache-packed C BaDAG with wide fallback):
         if template == enum.Template.PACKED:
             return self._render_c_packed(tpls, plas)
+
+        # Make Rust 'attached' or 'combined' variant (DAG-native):
+        if language == enum.Language.RUST:
+            if template == enum.Template.ATTACHED:
+                return self._render_rust_attached(tpls, plas, converter)
+            if template == enum.Template.COMBINED:
+                return self._render_rust_combined(tpls, plas, converter)
 
         # Make 'atatched' or 'combined' variant:
         # Pick templates:
@@ -590,5 +602,234 @@ class DecisionTreeClassifier(EstimatorBase, EstimatorApiABC):
             n_leaves=n_leaves,
             packed_nodes='\n'.join(node_lines),
             leaf_probas='\n'.join(leaf_proba_lines),
+        ))
+        return tpl_class.render(**plas_copy)
+
+    @staticmethod
+    def _format_rust_float(
+        val: float, suffix: str, converter: Callable[[object], str]
+    ) -> str:
+        """Format a float value as a valid Rust typed floating-point literal."""
+        if np.isnan(val):
+            return '{}::NAN'.format(suffix)
+        if np.isinf(val):
+            return (
+                '{}::INFINITY'.format(suffix)
+                if val > 0 else '{}::NEG_INFINITY'.format(suffix)
+            )
+        s = converter(val).strip()
+        if s.endswith('.'):
+            s += '0'
+        return '{}_{}'.format(s, suffix)
+
+    @staticmethod
+    def _has_shared_dag_nodes(lefts: list, rights: list) -> bool:
+        """Return True if any reachable node has in-degree > 1 (shared DAG node)."""
+        if not lefts:
+            return False
+        visited = {0}
+        stack = [0]
+        while stack:
+            u = stack.pop()
+            for child in (int(lefts[u]), int(rights[u])):
+                if child >= 0:
+                    if child in visited:
+                        return True
+                    visited.add(child)
+                    stack.append(child)
+        return False
+
+    def _render_rust_attached(
+        self,
+        tpls: Environment,
+        plas: dict,
+        converter: Callable[[object], str],
+    ) -> str:
+        """Render a DAG-native flat-array Rust DecisionTreeClassifier."""
+        lefts = self.model_data['lefts']
+        rights = self.model_data['rights']
+        thresholds = self.model_data['thresholds']
+        indices = self.model_data['indices']
+        classes = self.model_data['classes']
+
+        n_nodes = len(lefts)
+        n_features = int(self.meta_info['n_features'])
+        n_classes = int(self.meta_info['n_classes'])
+
+        impure_leaves = []
+        impure_leaves_map = {}
+        raw_nodes = []
+
+        for u in range(n_nodes):
+            if lefts[u] != -1 and thresholds[u] != -2.0:
+                thr_f32 = self._floor_float32(float(thresholds[u]))
+                raw_nodes.append(
+                    ('internal', thr_f32, int(indices[u]), int(rights[u]), int(lefts[u]))
+                )
+            else:
+                counts = classes[u]
+                total = float(sum(counts))
+                non_zero = [i for i, c in enumerate(counts) if c > 0]
+                if total > 0.0 and len(non_zero) == 1:
+                    raw_nodes.append(('pure', 0.0, None, non_zero[0], 0))
+                else:
+                    if total == 0.0:
+                        probs = tuple(1.0 / n_classes for _ in range(n_classes))
+                    else:
+                        probs = tuple(float(c) / total for c in counts)
+                    leaf_idx = impure_leaves_map.get(probs)
+                    if leaf_idx is None:
+                        leaf_idx = len(impure_leaves)
+                        impure_leaves_map[probs] = leaf_idx
+                        impure_leaves.append(probs)
+                    raw_nodes.append(('impure', 0.0, None, leaf_idx, 0))
+
+        all_pure = len(impure_leaves) == 0
+        fits_u16 = (
+            n_features < 65534
+            and n_nodes <= 65535
+            and n_classes <= 65535
+            and len(impure_leaves) <= 65535
+        )
+        idx_type = 'u16' if fits_u16 else 'u32'
+
+        node_lines = []
+        for kind, thr, feat, right_or_leaf, left_child in raw_nodes:
+            if kind == 'internal':
+                thr_str = self._format_rust_float(thr, 'f32', converter)
+                node_lines.append(
+                    '    Node({}, {}, {}, {}),'.format(
+                        thr_str, feat, right_or_leaf, left_child
+                    )
+                )
+            elif kind == 'pure':
+                node_lines.append(
+                    '    Node(0.0_f32, LEAF_PURE, {}, 0),'.format(right_or_leaf)
+                )
+            else:
+                node_lines.append(
+                    '    Node(0.0_f32, LEAF_IMPURE, {}, 0),'.format(right_or_leaf)
+                )
+
+        leaf_lines = []
+        for probs in impure_leaves:
+            vals = ', '.join(
+                self._format_rust_float(p, 'f64', converter) for p in probs
+            )
+            leaf_lines.append('    [{}],'.format(vals))
+
+        tpl_class = tpls.get_template('attached.class')
+        plas_copy = deepcopy(plas)
+        plas_copy.update(dict(
+            rust_idx_type=idx_type,
+            rust_all_pure=all_pure,
+            rust_n_nodes=n_nodes,
+            rust_nodes='\n'.join(node_lines),
+            rust_n_impure_leaves=len(impure_leaves),
+            rust_leaf_probas='\n'.join(leaf_lines),
+        ))
+        return tpl_class.render(**plas_copy)
+
+    def _render_rust_combined(
+        self,
+        tpls: Environment,
+        plas: dict,
+        converter: Callable[[object], str],
+    ) -> str:
+        """Render a Rust combined DecisionTreeClassifier (if/else for trees, O(n_nodes) match-loop for DAGs)."""
+        lefts = self.model_data['lefts']
+        rights = self.model_data['rights']
+        thresholds = self.model_data['thresholds']
+        indices = self.model_data['indices']
+        classes = self.model_data['classes']
+        n_classes = int(self.meta_info['n_classes'])
+        is_dag = self._has_shared_dag_nodes(lefts, rights)
+
+        def _leaf_proba_expr(u: int) -> str:
+            counts = classes[u]
+            total = float(sum(counts))
+            if total <= 0.0:
+                probs = [1.0 / n_classes for _ in range(n_classes)]
+            else:
+                probs = [float(c) / total for c in counts]
+            vals = ', '.join(
+                self._format_rust_float(p, 'f64', converter) for p in probs
+            )
+            return '[{}]'.format(vals)
+
+        def _leaf_class_idx(u: int) -> int:
+            counts = classes[u]
+            return int(max(range(n_classes), key=lambda c: counts[c]))
+
+        if is_dag:
+            def _build_dag_body(return_proba: bool) -> str:
+                lines = [
+                    '        let mut node: usize = 0;',
+                    '        loop {',
+                    '            match node {',
+                ]
+                for u in range(len(lefts)):
+                    if lefts[u] != -1 and thresholds[u] != -2.0:
+                        thr = self._format_rust_float(
+                            self._floor_float32(float(thresholds[u])),
+                            'f32',
+                            converter,
+                        )
+                        lines.append(
+                            '                {u} => node = if features[{f}] <= {thr} {{ {l} }} else {{ {r} }},'.format(
+                                u=u,
+                                f=int(indices[u]),
+                                thr=thr,
+                                l=int(lefts[u]),
+                                r=int(rights[u]),
+                            )
+                        )
+                    else:
+                        ret_val = _leaf_proba_expr(u) if return_proba else str(_leaf_class_idx(u))
+                        lines.append('                {} => return {},'.format(u, ret_val))
+                lines.append('                _ => unreachable!(),')
+                lines.append('            }')
+                lines.append('        }')
+                return '\n'.join(lines)
+
+            proba_body = _build_dag_body(return_proba=True)
+            predict_body = _build_dag_body(return_proba=False)
+        else:
+            def _build_tree_expr(u: int, depth: int, return_proba: bool) -> str:
+                ind = '    ' * depth
+                if lefts[u] != -1 and thresholds[u] != -2.0:
+                    thr = self._format_rust_float(
+                        self._floor_float32(float(thresholds[u])),
+                        'f32',
+                        converter,
+                    )
+                    l_body = _build_tree_expr(int(lefts[u]), depth + 1, return_proba)
+                    r_node = int(rights[u])
+                    if lefts[r_node] != -1 and thresholds[r_node] != -2.0:
+                        r_branch = _build_tree_expr(r_node, depth, return_proba).lstrip()
+                        return (
+                            '{ind}if features[{f}] <= {thr} {{\n'
+                            '{l_body}\n'
+                            '{ind}}} else {r_branch}'
+                        ).format(ind=ind, f=int(indices[u]), thr=thr, l_body=l_body, r_branch=r_branch)
+                    r_body = _build_tree_expr(r_node, depth + 1, return_proba)
+                    return (
+                        '{ind}if features[{f}] <= {thr} {{\n'
+                        '{l_body}\n'
+                        '{ind}}} else {{\n'
+                        '{r_body}\n'
+                        '{ind}}}'
+                    ).format(ind=ind, f=int(indices[u]), thr=thr, l_body=l_body, r_body=r_body)
+                ret_val = _leaf_proba_expr(u) if return_proba else str(_leaf_class_idx(u))
+                return '{}{}'.format(ind, ret_val)
+
+            proba_body = _build_tree_expr(0, 2, return_proba=True)
+            predict_body = _build_tree_expr(0, 2, return_proba=False)
+
+        tpl_class = tpls.get_template('combined.class')
+        plas_copy = deepcopy(plas)
+        plas_copy.update(dict(
+            rust_proba_body=proba_body,
+            rust_predict_body=predict_body,
         ))
         return tpl_class.render(**plas_copy)

@@ -9,6 +9,7 @@ from sklearn.datasets import load_breast_cancer, load_digits, load_iris, make_cl
 from sklearn.ensemble import ExtraTreesClassifier, RandomForestClassifier
 
 from sklearn_porter import Estimator
+from sklearn_porter import enums as enum
 from sklearn_porter.cli.command.port import main as port_main
 from sklearn_porter.cli.command.save import main as save_main
 from sklearn_porter.cli.command.show import main as show_main
@@ -823,4 +824,245 @@ def test_rust_optimization_error_handling_and_module_helpers(tmp_path: Path):
         clf, language='rust', template='attached', optimization='eytzinger'
     )
     assert 'Hot-Root Eytzinger' in code
+
+    # Explicit quickscorer/eytzinger must reject template='exported'
+    for exact_opt in ('quickscorer', 'eytzinger'):
+        with pytest.raises(ValueError, match='exported'):
+            Estimator(
+                clf, language='rust', template='exported', optimization=exact_opt
+            ).port()
+
+
+@pytest.mark.parametrize('label_map', [
+    {0: 10, 1: 20, 2: 30},
+    {0: 'setosa', 1: 'versicolor', 2: 'virginica'},
+])
+def test_rust_distill_auto_non_zero_based_and_string_labels(tmp_path: Path, label_map):
+    """Regression test: distill_auto handles non-zero-based and string teacher labels."""
+    from sklearn.model_selection import train_test_split
+
+    digits = load_digits()
+    mask = digits.target < 3
+    X_all = digits.data[mask]
+    y_idx = digits.target[mask]
+    y_lbl = np.array([label_map[int(v)] for v in y_idx])
+
+    X_tr, X_te, y_tr, y_te_lbl = train_test_split(
+        X_all, y_lbl, test_size=0.3, random_state=0, stratify=y_idx
+    )
+    clf = RandomForestClassifier(n_estimators=25, max_depth=8, random_state=0).fit(
+        X_tr, y_tr
+    )
+    # High target_fidelity forces Tier 2 adaptive oblivious sizing on 64-feature data
+    code = Estimator(
+        clf,
+        language='rust',
+        template='attached',
+        optimization='distill_auto',
+        calibration_data=X_tr,
+        target_fidelity=0.99,
+        optimization_kwargs={'n_samples': 3000, 'max_trees': 24},
+    ).port(to_json=True)
+    preds, _ = _run_batch_and_strict_compile(
+        code, X_te, tmp_path, f'distill_auto_lbl_{type(next(iter(label_map.values()))).__name__}'
+    )
+    expected_idx = np.argmax(clf.predict_proba(X_te), axis=1)
+    assert float(np.mean(preds == expected_idx)) >= 0.90
+
+
+@pytest.mark.parametrize('template', ['attached', 'combined', 'exported'])
+def test_rust_decision_tree_classifier_all_templates(tmp_path: Path, template: str):
+    """Verify DecisionTreeClassifier supports Rust attached/combined/exported with zero warnings."""
+    from sklearn.tree import DecisionTreeClassifier as SklearnDT
+
+    iris = load_iris()
+    dt = SklearnDT(max_depth=4, random_state=42).fit(iris.data, iris.target)
+    est = Estimator(dt, language='rust', template=template)
+
+    ported = est.port(to_json=True)
+    rs_code = ported[0] if isinstance(ported, tuple) else ported
+    src_path = tmp_path / f'dt_{template}.rs'
+    bin_path = tmp_path / f'dt_{template}'
+    src_path.write_text(rs_code, encoding='utf-8')
+    _compile_rust_strict(src_path, bin_path)
+
+    X_sub = iris.data[::5]
+    y_rs, p_rs = est.make(X_sub, n_jobs=1, directory=tmp_path, delete_created_files=True)
+    assert np.array_equal(y_rs, dt.predict(X_sub))
+    assert float(np.max(np.abs(p_rs - dt.predict_proba(X_sub)))) < 1e-12
+
+
+@pytest.mark.parametrize('template', ['attached', 'combined', 'exported'])
+def test_rust_compiled_single_badag_bridge(tmp_path: Path, template: str):
+    """End-to-end bridge: RandomForestClassifier compiled to single BaDAG exported to Rust."""
+    iris = load_iris()
+    rf = RandomForestClassifier(n_estimators=5, max_depth=2, random_state=42).fit(
+        iris.data, iris.target
+    )
+
+    # Verify unified calibration_data / target_fidelity forwarding with compile_mode
+    eps = 0.02
+    est = Estimator(
+        rf,
+        language='rust',
+        template=template,
+        compile_mode='exact',
+        calibration_data=iris.data,
+        compile_options=dict(preserve_proba=True, proba_eps=eps, time_limit_s=10.0),
+    )
+    assert est.compilation_report is not None
+    assert est.compilation_report.certified is True
+    assert est.can('rust', template, 'predict')
+    assert est.can('rust', template, 'predict_proba')
+
+    ported = est.port(to_json=True)
+    rs_code = ported[0] if isinstance(ported, tuple) else ported
+    src_path = tmp_path / f'badag_{template}.rs'
+    bin_path = tmp_path / f'badag_{template}'
+    src_path.write_text(rs_code, encoding='utf-8')
+    _compile_rust_strict(src_path, bin_path)
+
+    X_sub = iris.data[::6]
+    y_rs, p_rs = est.make(X_sub, n_jobs=1, directory=tmp_path, delete_created_files=True)
+    assert np.array_equal(y_rs, rf.predict(X_sub))
+    assert float(np.max(np.abs(p_rs - rf.predict_proba(X_sub)))) <= eps + 1e-3
+
+
+@pytest.mark.parametrize('template', ['attached', 'combined', 'exported'])
+def test_rust_compiled_factored_kdag_bridge(tmp_path: Path, template: str):
+    """End-to-end bridge: FactoredEnsembleDAG (shared DAG nodes) exported to Rust across all templates."""
+    from sklearn.model_selection import train_test_split
+
+    bc = load_breast_cancer()
+    X_tr, X_te, y_tr, _ = train_test_split(
+        bc.data, bc.target, test_size=0.25, random_state=42, stratify=bc.target
+    )
+    rf = RandomForestClassifier(n_estimators=40, max_depth=6, random_state=42).fit(
+        X_tr, y_tr
+    )
+
+    est = Estimator(
+        rf,
+        language='rust',
+        template=template,
+        compile_mode='auto',
+        calibration_data=X_tr,
+        target_fidelity=0.9999,  # force Tier 3 Factored K-BaDAG / pruned forest
+        compile_options=dict(preserve_proba=True, max_trees=10, k_clusters=3, time_limit_s=10.0),
+    )
+    assert est.compilation_report is not None
+    assert est.compilation_report.compiled_total_nodes < est.compilation_report.original_total_nodes
+
+    ported = est.port(to_json=True)
+    rs_code = ported[0] if isinstance(ported, tuple) else ported
+    src_path = tmp_path / f'kdag_{template}.rs'
+    bin_path = tmp_path / f'kdag_{template}'
+    src_path.write_text(rs_code, encoding='utf-8')
+    _compile_rust_strict(src_path, bin_path)
+
+    X_sub = X_te[:20]
+    y_rs, p_rs = est.make(X_sub, n_jobs=1, directory=tmp_path, delete_created_files=True)
+    assert float(np.mean(y_rs == rf.predict(X_sub))) >= 0.90
+    assert float(np.mean(np.abs(p_rs - rf.predict_proba(X_sub)))) <= 0.08
+
+
+def test_rust_dag_guards_and_unified_options(tmp_path: Path):
+    """Verify DAG guards on QuickScorer/Eytzinger, compile_mode+optimization guards, and cross-language calibration_data."""
+    from sklearn_porter.compiler import CompiledTreeDAG, FactoredEnsembleDAG
+    from sklearn_porter.estimator.RandomForestClassifier.rust_opt.exact import (
+        _has_shared_nodes,
+        can_use_eytzinger,
+        can_use_quickscorer,
+    )
+
+    # Construct a minimal shared-node diamond DAG (root 0 -> 1, 2; both 1 and 2 -> shared leaf 3)
+    diamond = dict(
+        lefts=[1, 3, 3, -1, -1],
+        rights=[2, 4, 4, -1, -1],
+        thresholds=[0.5, 0.2, 0.8, -2.0, -2.0],
+        indices=[0, 1, 1, -2, -2],
+        classes=[[0, 0], [0, 0], [0, 0], [10, 0], [0, 10]],
+    )
+    assert _has_shared_nodes([diamond]) is True
+    ok_qs, reason_qs = can_use_quickscorer([diamond], n_classes=2)
+    assert not ok_qs and 'DAG' in reason_qs
+    ok_ey, reason_ey = can_use_eytzinger([diamond], n_features=2, n_classes=2)
+    assert not ok_ey and 'DAG' in reason_ey
+
+    # Verify diamond DAG compiles and executes cleanly in RF Rust attached/combined/exported
+    iris = load_iris()
+    rf_small = RandomForestClassifier(n_estimators=5, max_depth=2, random_state=42).fit(
+        iris.data, iris.target
+    )
+    dag_ir = CompiledTreeDAG(
+        lefts=np.array(diamond['lefts'], dtype=np.int32),
+        rights=np.array(diamond['rights'], dtype=np.int32),
+        features=np.array(diamond['indices'], dtype=np.int32),
+        thresholds=np.array(diamond['thresholds'], dtype=np.float32),
+        classes=np.array([[0, 0], [0, 0], [0, 0], [1.0, 0.0], [0.0, 1.0]], dtype=np.float64),
+        pred_classes=np.array([-1, -1, -1, 0, 1], dtype=np.int32),
+        n_features=2,
+        n_classes=2,
+        is_dag=True,
+    )
+    fdag = FactoredEnsembleDAG(models=[dag_ir, dag_ir], n_classes=2)
+    from sklearn_porter.estimator.RandomForestClassifier import (
+        RandomForestClassifier as PorterRF,
+    )
+    porter_rf = PorterRF.from_compiled_forest(rf_small, fdag)
+    for tpl in ('attached', 'combined', 'exported'):
+        ported = porter_rf.port(
+            language=enum.Language.RUST,
+            template=enum.Template.convert(tpl),
+            class_name='DiamondRF',
+            converter=str,
+            to_json=True,
+        )
+        rs_code = ported[0] if isinstance(ported, tuple) else ported
+        src_p = tmp_path / f'diamond_{tpl}.rs'
+        bin_p = tmp_path / f'diamond_{tpl}'
+        src_p.write_text(rs_code, encoding='utf-8')
+        _compile_rust_strict(src_p, bin_p)
+        if tpl == 'exported':
+            json_p = tmp_path / 'diamond.json'
+            json_p.write_text(ported[1], encoding='utf-8')
+            out = subprocess.check_output([str(bin_p), str(json_p), '0.1', '0.1'], text=True)
+        else:
+            out = subprocess.check_output([str(bin_p), '0.1', '0.1'], text=True)
+        assert '"predict": 0' in out
+
+    # Combining compile_mode with approximate optimization must raise ValueError
+    with pytest.raises(ValueError, match='Cannot combine'):
+        Estimator(
+            rf_small,
+            language='rust',
+            template='attached',
+            compile_mode='exact',
+            optimization='prune',
+            calibration_data=iris.data,
+        ).port()
+
+    # Exact/standard optimization is accepted as a safe no-op on a single compiled BaDAG
+    code_noop = Estimator(
+        rf_small,
+        language='rust',
+        template='attached',
+        compile_mode='exact',
+        optimization='exact',
+        calibration_data=iris.data,
+    ).port()
+    assert 'pub struct RandomForestClassifier' in code_noop
+
+    # Unified calibration_data / target_fidelity works with compile_mode on non-Rust languages (e.g. C)
+    est_c = Estimator(
+        rf_small,
+        language='c',
+        template='attached',
+        compile_mode='auto',
+        calibration_data=iris.data,
+        target_fidelity=0.98,
+    )
+    assert est_c.compilation_report is not None
+    assert 'int predict(' in est_c.port()
+
 

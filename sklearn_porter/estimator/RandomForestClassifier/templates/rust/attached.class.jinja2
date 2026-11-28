@@ -15,6 +15,11 @@ const LEAF_PURE: NodeIdx = NodeIdx::MAX;
 const LEAF_IMPURE: NodeIdx = NodeIdx::MAX - 1;
 {% endif %}
 
+{% if rust_is_dag %}
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct Node(f32, NodeIdx, NodeIdx, NodeIdx); // (threshold, feature, right_or_leaf, left)
+{% else %}
 {% if rust_idx_type == 'u16' %}
 #[repr(C, align(8))]
 {% else %}
@@ -22,6 +27,7 @@ const LEAF_IMPURE: NodeIdx = NodeIdx::MAX - 1;
 {% endif %}
 #[derive(Copy, Clone)]
 struct Node(f32, NodeIdx, NodeIdx); // (threshold, feature, right_or_leaf)
+{% endif %}
 
 static NODES: [Node; {{ rust_n_nodes }}] = [
 {{ rust_nodes }}
@@ -80,6 +86,21 @@ impl {{ class_name }} {
         // SAFETY: All tree offsets, feature indices, child indices, and
         // class indices are verified in-bounds at transpile time.
         unsafe {
+            {% if rust_is_dag %}
+            for &offset in &TREE_OFFSETS {
+                let base = nodes_base.add(offset);
+                let mut idx: usize = 0;
+                loop {
+                    let node = *base.add(idx);
+                    if node.1 == LEAF_PURE {
+                        *counts.get_unchecked_mut(node.2 as usize) += 1;
+                        break;
+                    }
+                    let val = *features.get_unchecked(node.1 as usize);
+                    idx = if val <= node.0 { node.3 as usize } else { node.2 as usize };
+                }
+            }
+            {% else %}
             if N_ESTIMATORS < 6 {
                 for &offset in &TREE_OFFSETS {
                     let base = nodes_base.add(offset);
@@ -228,6 +249,7 @@ impl {{ class_name }} {
                 }
                 slot += 1;
             }
+            {% endif %}
         }
         counts
     }
@@ -272,6 +294,22 @@ impl {{ class_name }} {
         // SAFETY: All tree offsets, feature indices, child indices, class
         // indices, and leaf table indices are verified in-bounds at transpile time.
         unsafe {
+            {% if rust_is_dag %}
+            for &offset in &TREE_OFFSETS {
+                let base = nodes_base.add(offset);
+                let mut idx: usize = 0;
+                loop {
+                    let node = *base.add(idx);
+                    if node.1 < LEAF_IMPURE {
+                        let val = *features.get_unchecked(node.1 as usize);
+                        idx = if val <= node.0 { node.3 as usize } else { node.2 as usize };
+                    } else {
+                        Self::add_leaf(node, &mut probas);
+                        break;
+                    }
+                }
+            }
+            {% else %}
             if N_ESTIMATORS < 6 {
                 for &offset in &TREE_OFFSETS {
                     let base = nodes_base.add(offset);
@@ -421,6 +459,7 @@ impl {{ class_name }} {
                 }
                 slot += 1;
             }
+            {% endif %}
         }
         probas
     }

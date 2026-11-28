@@ -44,6 +44,7 @@ def port_rust_optimized(
     calibration_data: Optional[np.ndarray] = None,
     target_fidelity: Optional[float] = None,
     optimization_kwargs: Optional[Dict] = None,
+    is_compiled_forest: bool = False,
 ) -> Optional[str]:
     """Generate optimized Rust code for RandomForestClassifier / ExtraTreesClassifier.
 
@@ -78,6 +79,11 @@ def port_rust_optimized(
         return None
 
     if opt == 'quickscorer':
+        if template_value == 'exported':
+            raise ValueError(
+                'Optimization `quickscorer` generates self-contained Rust code and is not supported '
+                'with `template="exported"`; use `template="attached"` or `template="combined"`.'
+            )
         max_bytes = int((optimization_kwargs or {}).get('max_table_bytes', 1_048_576))
         ok, reason = can_use_quickscorer(
             estimators_data, meta_info['n_classes'], max_table_bytes=max_bytes
@@ -87,6 +93,11 @@ def port_rust_optimized(
         return generate_quickscorer(estimators_data, meta_info, plas, converter)
 
     if opt == 'eytzinger':
+        if template_value == 'exported':
+            raise ValueError(
+                'Optimization `eytzinger` generates self-contained Rust code and is not supported '
+                'with `template="exported"`; use `template="attached"` or `template="combined"`.'
+            )
         ok, reason = can_use_eytzinger(
             estimators_data, meta_info['n_features'], meta_info['n_classes']
         )
@@ -95,6 +106,12 @@ def port_rust_optimized(
         hot_depth = (optimization_kwargs or {}).get('hot_depth')
         return generate_eytzinger(
             estimators_data, meta_info, plas, converter, hot_depth=hot_depth
+        )
+
+    if is_compiled_forest:
+        raise ValueError(
+            'Cannot combine `compile_mode` with approximate Rust optimization `{}`; '
+            '`compile_mode` already compiles/compresses the ensemble.'.format(opt)
         )
 
     # Approximate / distilled modes require calibration_data (e.g. X_train)

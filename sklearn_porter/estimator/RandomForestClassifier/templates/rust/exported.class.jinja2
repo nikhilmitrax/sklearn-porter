@@ -14,6 +14,7 @@ const LEAF_IMPURE: u32 = u32::MAX - 1;
 struct Node {
     threshold: f32,
     feature: u32,
+    left: u32,
     right_or_leaf: u32,
 }
 
@@ -407,30 +408,46 @@ impl {{ class_name }} {
                 return Err("Inconsistent tree array lengths in model JSON".to_string());
             }
 
+            if n >= (LEAF_IMPURE as usize) {
+                return Err("Tree exceeds maximum supported node count".to_string());
+            }
+
+            // 3-color iterative DFS from root 0: catches true cycles while allowing shared DAG nodes.
+            let mut color = vec![0_u8; n]; // 0 = unvisited, 1 = on-path, 2 = done
+            let mut dfs_stack: Vec<(usize, bool)> = Vec::with_capacity(64);
+            dfs_stack.push((0, false));
+            while let Some((u, exiting)) = dfs_stack.pop() {
+                if u >= n {
+                    return Err(format!("Node index {} out of bounds (len {})", u, n));
+                }
+                if exiting {
+                    color[u] = 2;
+                    continue;
+                }
+                if color[u] == 1 {
+                    return Err("Cycle detected in decision tree".to_string());
+                }
+                if color[u] == 2 {
+                    continue;
+                }
+                color[u] = 1;
+                dfs_stack.push((u, true));
+                if raw.thresholds[u] != -2.0 {
+                    let left = raw.lefts[u];
+                    let right = raw.rights[u];
+                    if left < 0 || right < 0 || (left as usize) >= n || (right as usize) >= n {
+                        return Err("Invalid child node index".to_string());
+                    }
+                    dfs_stack.push((right as usize, false));
+                    dfs_stack.push((left as usize, false));
+                }
+            }
+
             let tree_start = nodes.len();
             tree_offsets.push(tree_start);
 
-            let mut visited = vec![false; n];
-            let mut stack: Vec<(usize, Option<usize>)> = Vec::with_capacity(64);
-            stack.push((0, None));
-
-            while let Some((src_idx, patch_parent)) = stack.pop() {
-                if src_idx >= n {
-                    return Err(format!("Node index {} out of bounds (len {})", src_idx, n));
-                }
-                if visited[src_idx] {
-                    return Err("Cycle detected in decision tree".to_string());
-                }
-                visited[src_idx] = true;
-
-                let rel_dst = nodes.len() - tree_start;
-                if rel_dst >= (LEAF_IMPURE as usize) {
-                    return Err("Tree exceeds maximum supported node count".to_string());
-                }
-                if let Some(parent_abs) = patch_parent {
-                    nodes[parent_abs].right_or_leaf = rel_dst as u32;
-                }
-
+            // Pack all nodes directly in O(n) preserving DAG node indices (root stays at 0).
+            for src_idx in 0..n {
                 if raw.thresholds[src_idx] != -2.0 {
                     let feat = raw.indices[src_idx];
                     if feat < 0 || (feat as u32) >= LEAF_IMPURE {
@@ -447,16 +464,12 @@ impl {{ class_name }} {
                         return Err("Invalid child node index".to_string());
                     }
 
-                    let parent_abs = nodes.len();
                     nodes.push(Node {
                         threshold: floor_f32(raw.thresholds[src_idx]),
                         feature: feat as u32,
-                        right_or_leaf: 0,
+                        left: left as u32,
+                        right_or_leaf: right as u32,
                     });
-
-                    // Push right first so left is popped immediately next at rel_dst + 1.
-                    stack.push((right as usize, Some(parent_abs)));
-                    stack.push((left as usize, None));
                 } else {
                     let counts = &raw.classes[src_idx];
                     if counts.len() != n_classes {
@@ -477,6 +490,7 @@ impl {{ class_name }} {
                         nodes.push(Node {
                             threshold: 0.0,
                             feature: LEAF_PURE,
+                            left: 0,
                             right_or_leaf: nz_class as u32,
                         });
                     } else {
@@ -495,6 +509,7 @@ impl {{ class_name }} {
                         nodes.push(Node {
                             threshold: 0.0,
                             feature: LEAF_IMPURE,
+                            left: 0,
                             right_or_leaf: leaf_idx as u32,
                         });
                     }
@@ -600,7 +615,7 @@ impl {{ class_name }} {
                             break;
                         }
                         let val = *features.get_unchecked(node.feature as usize);
-                        idx = if val <= node.threshold { idx + 1 } else { node.right_or_leaf as usize };
+                        idx = if val <= node.threshold { node.left as usize } else { node.right_or_leaf as usize };
                     }
                 }
                 return;
@@ -635,7 +650,7 @@ impl {{ class_name }} {
                     }
                 } else {
                     let v0 = *features.get_unchecked(n0.feature as usize);
-                    i0 = if v0 <= n0.threshold { i0 + 1 } else { n0.right_or_leaf as usize };
+                    i0 = if v0 <= n0.threshold { n0.left as usize } else { n0.right_or_leaf as usize };
                 }
 
                 let n1 = *b1.add(i1);
@@ -651,7 +666,7 @@ impl {{ class_name }} {
                     }
                 } else {
                     let v1 = *features.get_unchecked(n1.feature as usize);
-                    i1 = if v1 <= n1.threshold { i1 + 1 } else { n1.right_or_leaf as usize };
+                    i1 = if v1 <= n1.threshold { n1.left as usize } else { n1.right_or_leaf as usize };
                 }
 
                 let n2 = *b2.add(i2);
@@ -667,7 +682,7 @@ impl {{ class_name }} {
                     }
                 } else {
                     let v2 = *features.get_unchecked(n2.feature as usize);
-                    i2 = if v2 <= n2.threshold { i2 + 1 } else { n2.right_or_leaf as usize };
+                    i2 = if v2 <= n2.threshold { n2.left as usize } else { n2.right_or_leaf as usize };
                 }
 
                 let n3 = *b3.add(i3);
@@ -683,7 +698,7 @@ impl {{ class_name }} {
                     }
                 } else {
                     let v3 = *features.get_unchecked(n3.feature as usize);
-                    i3 = if v3 <= n3.threshold { i3 + 1 } else { n3.right_or_leaf as usize };
+                    i3 = if v3 <= n3.threshold { n3.left as usize } else { n3.right_or_leaf as usize };
                 }
 
                 let n4 = *b4.add(i4);
@@ -699,7 +714,7 @@ impl {{ class_name }} {
                     }
                 } else {
                     let v4 = *features.get_unchecked(n4.feature as usize);
-                    i4 = if v4 <= n4.threshold { i4 + 1 } else { n4.right_or_leaf as usize };
+                    i4 = if v4 <= n4.threshold { n4.left as usize } else { n4.right_or_leaf as usize };
                 }
 
                 let n5 = *b5.add(i5);
@@ -715,7 +730,7 @@ impl {{ class_name }} {
                     }
                 } else {
                     let v5 = *features.get_unchecked(n5.feature as usize);
-                    i5 = if v5 <= n5.threshold { i5 + 1 } else { n5.right_or_leaf as usize };
+                    i5 = if v5 <= n5.threshold { n5.left as usize } else { n5.right_or_leaf as usize };
                 }
             }
 
@@ -731,7 +746,7 @@ impl {{ class_name }} {
                             break;
                         }
                         let val = *features.get_unchecked(node.feature as usize);
-                        idx = if val <= node.threshold { idx + 1 } else { node.right_or_leaf as usize };
+                        idx = if val <= node.threshold { node.left as usize } else { node.right_or_leaf as usize };
                     }
                 }
                 slot += 1;
@@ -762,7 +777,7 @@ impl {{ class_name }} {
                         let node = *base.add(idx);
                         if node.feature < LEAF_IMPURE {
                             let val = *features.get_unchecked(node.feature as usize);
-                            idx = if val <= node.threshold { idx + 1 } else { node.right_or_leaf as usize };
+                            idx = if val <= node.threshold { node.left as usize } else { node.right_or_leaf as usize };
                         } else {
                             Self::add_leaf_exported(node, leaves_base, n_classes, probas);
                             break;
@@ -791,7 +806,7 @@ impl {{ class_name }} {
                 let n0 = *b0.add(i0);
                 if n0.feature < LEAF_IMPURE {
                     let v0 = *features.get_unchecked(n0.feature as usize);
-                    i0 = if v0 <= n0.threshold { i0 + 1 } else { n0.right_or_leaf as usize };
+                    i0 = if v0 <= n0.threshold { n0.left as usize } else { n0.right_or_leaf as usize };
                 } else {
                     Self::add_leaf_exported(n0, leaves_base, n_classes, probas);
                     if next_tree < n_trees {
@@ -807,7 +822,7 @@ impl {{ class_name }} {
                 let n1 = *b1.add(i1);
                 if n1.feature < LEAF_IMPURE {
                     let v1 = *features.get_unchecked(n1.feature as usize);
-                    i1 = if v1 <= n1.threshold { i1 + 1 } else { n1.right_or_leaf as usize };
+                    i1 = if v1 <= n1.threshold { n1.left as usize } else { n1.right_or_leaf as usize };
                 } else {
                     Self::add_leaf_exported(n1, leaves_base, n_classes, probas);
                     if next_tree < n_trees {
@@ -823,7 +838,7 @@ impl {{ class_name }} {
                 let n2 = *b2.add(i2);
                 if n2.feature < LEAF_IMPURE {
                     let v2 = *features.get_unchecked(n2.feature as usize);
-                    i2 = if v2 <= n2.threshold { i2 + 1 } else { n2.right_or_leaf as usize };
+                    i2 = if v2 <= n2.threshold { n2.left as usize } else { n2.right_or_leaf as usize };
                 } else {
                     Self::add_leaf_exported(n2, leaves_base, n_classes, probas);
                     if next_tree < n_trees {
@@ -839,7 +854,7 @@ impl {{ class_name }} {
                 let n3 = *b3.add(i3);
                 if n3.feature < LEAF_IMPURE {
                     let v3 = *features.get_unchecked(n3.feature as usize);
-                    i3 = if v3 <= n3.threshold { i3 + 1 } else { n3.right_or_leaf as usize };
+                    i3 = if v3 <= n3.threshold { n3.left as usize } else { n3.right_or_leaf as usize };
                 } else {
                     Self::add_leaf_exported(n3, leaves_base, n_classes, probas);
                     if next_tree < n_trees {
@@ -855,7 +870,7 @@ impl {{ class_name }} {
                 let n4 = *b4.add(i4);
                 if n4.feature < LEAF_IMPURE {
                     let v4 = *features.get_unchecked(n4.feature as usize);
-                    i4 = if v4 <= n4.threshold { i4 + 1 } else { n4.right_or_leaf as usize };
+                    i4 = if v4 <= n4.threshold { n4.left as usize } else { n4.right_or_leaf as usize };
                 } else {
                     Self::add_leaf_exported(n4, leaves_base, n_classes, probas);
                     if next_tree < n_trees {
@@ -871,7 +886,7 @@ impl {{ class_name }} {
                 let n5 = *b5.add(i5);
                 if n5.feature < LEAF_IMPURE {
                     let v5 = *features.get_unchecked(n5.feature as usize);
-                    i5 = if v5 <= n5.threshold { i5 + 1 } else { n5.right_or_leaf as usize };
+                    i5 = if v5 <= n5.threshold { n5.left as usize } else { n5.right_or_leaf as usize };
                 } else {
                     Self::add_leaf_exported(n5, leaves_base, n_classes, probas);
                     if next_tree < n_trees {
@@ -894,7 +909,7 @@ impl {{ class_name }} {
                         let node = *b.add(idx);
                         if node.feature < LEAF_IMPURE {
                             let val = *features.get_unchecked(node.feature as usize);
-                            idx = if val <= node.threshold { idx + 1 } else { node.right_or_leaf as usize };
+                            idx = if val <= node.threshold { node.left as usize } else { node.right_or_leaf as usize };
                         } else {
                             Self::add_leaf_exported(node, leaves_base, n_classes, probas);
                             break;

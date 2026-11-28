@@ -104,6 +104,11 @@ class Estimator:
 
         self.compile_mode = compile_mode
         self.compile_options = dict(compile_options) if compile_options else {}
+        if compile_mode is not None:
+            if calibration_data is not None and 'X_calib' not in self.compile_options:
+                self.compile_options['X_calib'] = calibration_data
+            if target_fidelity is not None and 'min_fidelity' not in self.compile_options:
+                self.compile_options['min_fidelity'] = target_fidelity
         self.compilation_report = None
 
         self.estimator = estimator  # see @estimator.setter
@@ -282,6 +287,45 @@ class Estimator:
         self._optimization_kwargs = optimization_kwargs
 
     def _build_opt_kwargs(self) -> Dict:
+        supports_rust_opt = bool(
+            getattr(self._estimator, 'SUPPORTS_RUST_OPTIMIZATION', False)
+        )
+        if self.compile_mode is not None:
+            has_rust_opt_only = (
+                self._optimization is not None
+                or self._optimization_kwargs is not None
+            )
+            if has_rust_opt_only:
+                if self._language is not enum.Language.RUST:
+                    raise exception.NotSupportedYetError(
+                        'The `optimization` options are only supported for Rust '
+                        '`RandomForestClassifier` / `ExtraTreesClassifier`.'
+                    )
+                if not supports_rust_opt:
+                    opt_norm = (
+                        str(self._optimization).strip().lower()
+                        if self._optimization is not None
+                        else None
+                    )
+                    if opt_norm in ('exact', 'standard') and self._optimization_kwargs is None:
+                        return {}
+                    raise ValueError(
+                        'Cannot combine `compile_mode` (compiled to a single BaDAG) '
+                        'with Rust RF optimization `{}`.'.format(
+                            self._optimization
+                            if self._optimization is not None
+                            else 'optimization_kwargs'
+                        )
+                    )
+            if supports_rust_opt and self._language is enum.Language.RUST:
+                return dict(
+                    optimization=self._optimization,
+                    calibration_data=self._calibration_data,
+                    target_fidelity=self._target_fidelity,
+                    optimization_kwargs=self._optimization_kwargs,
+                )
+            return {}
+
         has_opt = any(
             v is not None
             for v in (
@@ -290,9 +334,6 @@ class Estimator:
                 self._target_fidelity,
                 self._optimization_kwargs,
             )
-        )
-        supports_rust_opt = bool(
-            getattr(self._estimator, 'SUPPORTS_RUST_OPTIMIZATION', False)
         )
         if has_opt and not (supports_rust_opt and self._language is enum.Language.RUST):
             raise exception.NotSupportedYetError(
