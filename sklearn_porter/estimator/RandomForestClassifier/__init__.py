@@ -30,6 +30,7 @@ class RandomForestClassifier(EstimatorBase, EstimatorApiABC):
     SUPPORT = {
         enum.Language.C: {
             enum.Template.COMBINED: enum.ALL_METHODS,
+            enum.Template.DAG_GOTO: enum.ALL_METHODS,
         },
         enum.Language.GO: {
             enum.Template.EXPORTED: enum.ALL_METHODS,
@@ -106,6 +107,24 @@ class RandomForestClassifier(EstimatorBase, EstimatorApiABC):
         L.info('Model data (keys): {}'.format(self.model_data.keys()))
         L.opt(lazy=True).debug('Model data: {}'.format(self.model_data))
 
+    @classmethod
+    def from_compiled_forest(cls, orig_estimator, fdag) -> 'RandomForestClassifier':
+        """Create a RandomForestClassifier exporter directly from a compiled FactoredEnsembleDAG."""
+        obj = cls.__new__(cls)
+        obj.placeholders = deepcopy(cls.placeholders)
+        EstimatorBase.__init__(obj, orig_estimator)
+        obj.estimators = []
+        obj.n_estimators = int(fdag.n_models)
+        obj.n_features = int(fdag.n_features)
+        obj.n_classes = int(fdag.n_classes)
+        obj.meta_info = dict(
+            n_estimators=obj.n_estimators,
+            n_classes=obj.n_classes,
+            n_features=obj.n_features,
+        )
+        obj.model_data = dict(estimators=fdag.to_porter_forest_dicts())
+        return obj
+
     def port(
         self,
         language: enum.Language,
@@ -171,6 +190,10 @@ class RandomForestClassifier(EstimatorBase, EstimatorApiABC):
             plas['model'] = tpl_init.render(name='model', value=model_data)
             out_class = tpl_class.render(**plas)
             return out_class
+
+        # Make 'dag_goto' variant (zero-indirection C goto-label multi-DAG with noinline guard):
+        if template == enum.Template.DAG_GOTO:
+            return self._render_c_dag_goto(tpls, plas)
 
         # Make 'combined' variant:
         # Pick templates:
@@ -374,3 +397,66 @@ class RandomForestClassifier(EstimatorBase, EstimatorApiABC):
             out_join = tpls.get_template('join').render()
             out += out_join.join(clazzes) + out_join
         return out
+
+    def _render_c_dag_goto(self, tpls: Environment, plas: dict) -> str:
+        estimators_data = self.model_data.get('estimators', [])
+        n_estimators = max(len(estimators_data), 1)
+        n_classes = int(self.meta_info['n_classes'])
+        total_nodes = sum(len(ed['lefts']) for ed in estimators_data)
+
+        # Guard against GCC -O3 block-duplication blowup when inlining large multi-DAGs
+        fn_qual = 'static PORTER_NOINLINE void' if (n_estimators > 1 and total_nodes > 300) else 'static inline void'
+
+        fn_blocks = []
+        call_lines = []
+        inv_n = 1.0 / float(n_estimators)
+
+        for m_idx, ed in enumerate(estimators_data):
+            lefts = ed['lefts']
+            rights = ed['rights']
+            thresholds = ed['thresholds']
+            indices = ed['indices']
+            classes = ed['classes']
+            n_nodes = len(lefts)
+
+            lines = ['{} dag_{}(const float features[N_FEATURES], double *output) {{'.format(fn_qual, m_idx)]
+            if lefts[0] == -1:
+                row = classes[0]
+                s = float(sum(row))
+                for c in range(n_classes):
+                    p = (1.0 / n_classes) if s <= 0.0 else (float(row[c]) / s)
+                    v = p * inv_n
+                    if v != 0.0:
+                        lines.append('    output[{}] += {:.17g};'.format(c, v))
+                lines.append('}')
+            else:
+                for u in range(n_nodes):
+                    lines.append('L_{}_{}:'.format(m_idx, u))
+                    if lefts[u] == -1:
+                        row = classes[u]
+                        s = float(sum(row))
+                        for c in range(n_classes):
+                            p = (1.0 / n_classes) if s <= 0.0 else (float(row[c]) / s)
+                            v = p * inv_n
+                            if v != 0.0:
+                                lines.append('    output[{}] += {:.17g};'.format(c, v))
+                        lines.append('    return;')
+                    else:
+                        lines.append(
+                            '    if (features[{}] <= {:.17g}) goto L_{}_{}; else goto L_{}_{};'.format(
+                                int(indices[u]), float(thresholds[u]),
+                                m_idx, int(lefts[u]), m_idx, int(rights[u])
+                            )
+                        )
+                lines.append('}')
+
+            fn_blocks.append('\n'.join(lines))
+            call_lines.append('    dag_{}(features, result);'.format(m_idx))
+
+        tpl_class = tpls.get_template('dag_goto.class')
+        plas_copy = deepcopy(plas)
+        plas_copy.update(dict(
+            dag_functions='\n\n'.join(fn_blocks),
+            dag_calls='\n'.join(call_lines),
+        ))
+        return tpl_class.render(**plas_copy)

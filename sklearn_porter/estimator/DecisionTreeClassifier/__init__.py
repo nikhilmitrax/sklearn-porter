@@ -3,12 +3,14 @@ from json import dumps, encoder
 from textwrap import indent
 from typing import Callable, Tuple, Union
 
+import numpy as np
 from jinja2 import Environment
 from loguru import logger as L
 
 # scikit-learn
-from sklearn.tree.tree import \
-    DecisionTreeClassifier as DecisionTreeClassifierClass
+from sklearn.tree import (
+    DecisionTreeClassifier as DecisionTreeClassifierClass,
+)
 
 # sklearn-porter
 from sklearn_porter import enums as enum
@@ -30,6 +32,8 @@ class DecisionTreeClassifier(EstimatorBase, EstimatorApiABC):
         enum.Language.C: {
             enum.Template.ATTACHED: enum.ALL_METHODS,
             enum.Template.COMBINED: enum.ALL_METHODS,
+            enum.Template.DAG_GOTO: enum.ALL_METHODS,
+            enum.Template.PACKED: enum.ALL_METHODS,
         },
         enum.Language.GO: {
             enum.Template.ATTACHED: enum.ALL_METHODS,
@@ -66,30 +70,57 @@ class DecisionTreeClassifier(EstimatorBase, EstimatorApiABC):
         est = self.estimator  # alias
 
         # Is the estimator fitted?
-        try:
-            getattr(est, 'n_features_')  # for sklearn >  0.19
-            getattr(est.tree_, 'value')  # for sklearn <= 0.18
-        except AttributeError:
+        if not hasattr(est, 'tree_') or not hasattr(est.tree_, 'value'):
+            raise exception.NotFittedEstimatorError(self.estimator_name)
+
+        n_features = getattr(est, 'n_features_in_', None)
+        if n_features is None:
+            n_features = getattr(est, 'n_features_', None)
+        if n_features is None:
+            n_features = getattr(est.tree_, 'n_features', None)
+        if n_features is None:
             raise exception.NotFittedEstimatorError(self.estimator_name)
 
         # Extract and save meta information:
+        tree = est.tree_
         self.meta_info = dict(
-            n_features=est.n_features_,
-            n_classes=len(est.tree_.value.tolist()[0][0]),
+            n_features=int(n_features),
+            n_classes=int(tree.value.shape[2]),
         )
         L.info('Meta info (keys): {}'.format(self.meta_info.keys()))
         L.opt(lazy=True).debug('Meta info: {}'.format(self.meta_info))
 
-        # Extract and save model data:
+        # Extract and save model data (supports both pre-1.4 raw counts and >=1.4 proportions):
+        raw_values = tree.value[:, 0, :]
+        if hasattr(tree, 'weighted_n_node_samples') and np.allclose(raw_values.sum(axis=1), 1.0, atol=1e-5):
+            class_counts = np.rint(raw_values * tree.weighted_n_node_samples[:, None]).astype(int).tolist()
+        else:
+            class_counts = np.rint(raw_values).astype(int).tolist()
+
         self.model_data = dict(
-            lefts=est.tree_.children_left.tolist(),
-            rights=est.tree_.children_right.tolist(),
-            thresholds=est.tree_.threshold.tolist(),
-            indices=est.tree_.feature.tolist(),
-            classes=[[int(c) for c in l[0]] for l in est.tree_.value.tolist()],
+            lefts=tree.children_left.tolist(),
+            rights=tree.children_right.tolist(),
+            thresholds=tree.threshold.tolist(),
+            indices=tree.feature.tolist(),
+            classes=class_counts,
         )
+        self._compiled_dag = None
         L.info('Model data (keys): {}'.format(self.model_data.keys()))
         L.opt(lazy=True).debug('Model data: {}'.format(self.model_data))
+
+    @classmethod
+    def from_compiled_dag(cls, orig_estimator, dag) -> 'DecisionTreeClassifier':
+        """Create a DecisionTreeClassifier exporter directly from a compiled BaT/BaDAG."""
+        obj = cls.__new__(cls)
+        obj.placeholders = deepcopy(cls.placeholders)
+        EstimatorBase.__init__(obj, orig_estimator)
+        obj.meta_info = dict(
+            n_features=int(dag.n_features),
+            n_classes=int(dag.n_classes),
+        )
+        obj.model_data = dag.to_porter_dict()
+        obj._compiled_dag = dag
+        return obj
 
     def port(
         self,
@@ -142,6 +173,14 @@ class DecisionTreeClassifier(EstimatorBase, EstimatorApiABC):
             encoder.FLOAT_REPR = lambda o: converter(o)
             model_data = dumps(self.model_data, separators=(',', ':'))
             return out_class, model_data
+
+        # Make 'dag_goto' variant (zero-indirection C goto-label BaDAG):
+        if template == enum.Template.DAG_GOTO:
+            return self._render_c_dag_goto(tpls, plas)
+
+        # Make 'packed' variant (8-byte cache-packed C BaDAG with wide fallback):
+        if template == enum.Template.PACKED:
+            return self._render_c_packed(tpls, plas)
 
         # Make 'atatched' or 'combined' variant:
         # Pick templates:
@@ -217,6 +256,15 @@ class DecisionTreeClassifier(EstimatorBase, EstimatorApiABC):
 
         # Make 'combined' variant:
         if template == enum.Template.COMBINED:
+            dag = getattr(self, '_compiled_dag', None)
+            if dag is not None and dag.is_dag and dag.n_tree_leaves > 2000:
+                L.warning(
+                    'Unrolling a large compiled BaDAG ({} unique nodes, {} tree paths) '
+                    'into `combined` if/else code; consider `attached` or `exported` '
+                    'templates to preserve DAG compactness.',
+                    dag.n_nodes,
+                    dag.n_tree_leaves,
+                )
             tpl_class = tpls.get_template('combined.class')
             out_tree = self._create_tree(tpls, language, converter)
             plas.update(dict(tree=out_tree))
@@ -373,3 +421,176 @@ class DecisionTreeClassifier(EstimatorBase, EstimatorApiABC):
             out_join = tpls.get_template('join').render()
             out += out_join.join(clazzes) + out_join
         return out
+
+    @staticmethod
+    def _c_float_literal(val: float) -> str:
+        s = '{:.9g}'.format(float(val))
+        if '.' not in s and 'e' not in s and 'E' not in s:
+            s += '.0'
+        return s + 'f'
+
+    @staticmethod
+    def _floor_float32(val: float) -> float:
+        """Largest float32 <= val so `(float32)x <= (float64)val` is bit-exact in float32."""
+        f32 = np.float32(val)
+        if float(f32) > float(val):
+            f32 = np.nextafter(f32, np.float32(-np.inf))
+        return float(f32)
+
+    @staticmethod
+    def _leaf_argmax_and_proba(row):
+        total = float(sum(row))
+        n_c = len(row)
+        best = 0
+        for c in range(1, n_c):
+            if row[c] > row[best]:
+                best = c
+        if total <= 0.0:
+            probs = [1.0 / n_c] * n_c
+        else:
+            probs = [float(v) / total for v in row]
+        return best, probs
+
+    def _render_c_dag_goto(self, tpls: Environment, plas: dict) -> str:
+        lefts = self.model_data['lefts']
+        rights = self.model_data['rights']
+        thresholds = self.model_data['thresholds']
+        indices = self.model_data['indices']
+        classes = self.model_data['classes']
+        n_nodes = len(lefts)
+        n_classes = int(self.meta_info['n_classes'])
+
+        # 1. predict() body
+        pred_lines = []
+        if lefts[0] == -1:
+            best, _ = self._leaf_argmax_and_proba(classes[0])
+            pred_lines.append('    return {};'.format(best))
+        else:
+            for u in range(n_nodes):
+                if lefts[u] == -1:
+                    continue
+                l_id, r_id = int(lefts[u]), int(rights[u])
+                if lefts[l_id] == -1:
+                    l_best, _ = self._leaf_argmax_and_proba(classes[l_id])
+                    l_stmt = 'return {};'.format(l_best)
+                else:
+                    l_stmt = 'goto L_{};'.format(l_id)
+                if lefts[r_id] == -1:
+                    r_best, _ = self._leaf_argmax_and_proba(classes[r_id])
+                    r_stmt = 'return {};'.format(r_best)
+                else:
+                    r_stmt = 'goto L_{};'.format(r_id)
+                pred_lines.append('L_{}:'.format(u))
+                pred_lines.append(
+                    '    if (features[{}] <= {:.17g}) {{ {} }} else {{ {} }}'.format(
+                        int(indices[u]), float(thresholds[u]), l_stmt, r_stmt
+                    )
+                )
+
+        # 2. predict_proba() body
+        proba_lines = []
+        if lefts[0] == -1:
+            _, probs = self._leaf_argmax_and_proba(classes[0])
+            for c in range(n_classes):
+                proba_lines.append('    result[{}] = {:.17g};'.format(c, probs[c]))
+        else:
+            for u in range(n_nodes):
+                proba_lines.append('P_{}:'.format(u))
+                if lefts[u] == -1:
+                    _, probs = self._leaf_argmax_and_proba(classes[u])
+                    for c in range(n_classes):
+                        proba_lines.append('    result[{}] = {:.17g};'.format(c, probs[c]))
+                    proba_lines.append('    return;')
+                else:
+                    proba_lines.append(
+                        '    if (features[{}] <= {:.17g}) goto P_{}; else goto P_{};'.format(
+                            int(indices[u]), float(thresholds[u]), int(lefts[u]), int(rights[u])
+                        )
+                    )
+
+        tpl_class = tpls.get_template('dag_goto.class')
+        plas_copy = deepcopy(plas)
+        plas_copy.update(dict(
+            predict_body='\n'.join(pred_lines),
+            predict_proba_body='\n'.join(proba_lines),
+        ))
+        return tpl_class.render(**plas_copy)
+
+    def _render_c_packed(self, tpls: Environment, plas: dict) -> str:
+        lefts = self.model_data['lefts']
+        rights = self.model_data['rights']
+        thresholds = self.model_data['thresholds']
+        indices = self.model_data['indices']
+        classes = self.model_data['classes']
+        n_nodes = len(lefts)
+        n_features = int(self.meta_info['n_features'])
+        n_classes = int(self.meta_info['n_classes'])
+
+        # Build compact leaf probability table (16-bit quantized simplex probabilities)
+        leaf_map = {}
+        leaf_rows = []
+        for u in range(n_nodes):
+            if lefts[u] == -1:
+                leaf_map[u] = len(leaf_rows)
+                best, probs = self._leaf_argmax_and_proba(classes[u])
+                qrow = [int(round(p * 65535.0)) for p in probs]
+                if sum(qrow) <= 0:
+                    qrow[best] = 65535
+                leaf_rows.append((best, qrow))
+
+        n_leaves = len(leaf_rows)
+        is_compact = (
+            n_nodes < 4096
+            and n_features < 128
+            and n_classes < 256
+            and n_leaves < 4096
+        )
+
+        node_lines = []
+        if is_compact:
+            for u in range(n_nodes):
+                if lefts[u] == -1:
+                    l_idx = leaf_map[u]
+                    best = leaf_rows[l_idx][0]
+                    meta = (1 << 31) | ((l_idx & 0xFFF) << 8) | (best & 0xFF)
+                    node_lines.append('    {{{}u, 0.0f}},'.format(meta))
+                else:
+                    meta = (
+                        ((int(indices[u]) & 0x7F) << 24)
+                        | ((int(rights[u]) & 0xFFF) << 12)
+                        | (int(lefts[u]) & 0xFFF)
+                    )
+                    thr32 = self._floor_float32(float(thresholds[u]))
+                    node_lines.append(
+                        '    {{{}u, {}}},'.format(meta, self._c_float_literal(thr32))
+                    )
+        else:
+            for u in range(n_nodes):
+                if lefts[u] == -1:
+                    l_idx = leaf_map[u]
+                    best = leaf_rows[l_idx][0]
+                    node_lines.append(
+                        '    {{-1, -1, {}, {}, -2.0}},'.format(best, l_idx)
+                    )
+                else:
+                    node_lines.append(
+                        '    {{{}, {}, {}, 0, {:.17g}}},'.format(
+                            int(lefts[u]), int(rights[u]), int(indices[u]), float(thresholds[u])
+                        )
+                    )
+
+        leaf_proba_lines = [
+            '    {{{}}},'.format(', '.join(str(v) for v in qrow))
+            for _, qrow in leaf_rows
+        ]
+
+        tpl_class = tpls.get_template('packed.class')
+        plas_copy = deepcopy(plas)
+        plas_copy.update(dict(
+            is_compact=is_compact,
+            n_nodes=n_nodes,
+            n_leaves=n_leaves,
+            packed_nodes='\n'.join(node_lines),
+            leaf_probas='\n'.join(leaf_proba_lines),
+        ))
+        return tpl_class.render(**plas_copy)

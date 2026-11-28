@@ -1,0 +1,48 @@
+{% extends 'base.attached.class' %}
+
+{% block content %}
+#include <stdlib.h>
+#include <stdio.h>
+#include <math.h>
+
+#define N_FEATURES {{ n_features }}
+#define N_CLASSES {{ n_classes }}
+
+int predict(const float features[N_FEATURES]) {
+{{ predict_body }}
+}
+
+void predict_proba(const float features[N_FEATURES], double *result) {
+{{ predict_proba_body }}
+}
+
+int main(int argc, const char *argv[]) {
+    float features[N_FEATURES];
+    int i;
+    for (i = 1; i < argc && i <= N_FEATURES; i++) {
+        features[i - 1] = (float)atof(argv[i]);
+    }
+
+    {% if is_test or to_json %}
+    double probabilities[N_CLASSES];
+    predict_proba(features, probabilities);
+    printf("{\"predict\": %d, \"predict_proba\": [", predict(features));
+    for (i = 0; i < N_CLASSES; i++) {
+        printf("%.6f", probabilities[i]);
+        if (i < (N_CLASSES - 1)) {
+            printf(",");
+        }
+    }
+    printf("]}");
+    {% else %}
+    printf("Predicted class: #%d\n", predict(features));
+    double probabilities[N_CLASSES];
+    predict_proba(features, probabilities);
+    for (i = 0; i < N_CLASSES; i++) {
+        printf("Probability of class #%d: %.6f\n", i, probabilities[i]);
+    }
+    {% endif %}
+
+    return 0;
+}
+{% endblock %}

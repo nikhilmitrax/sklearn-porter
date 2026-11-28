@@ -26,7 +26,7 @@ class {{ class_name }}
 
 	def _norm_vals (nums)
 		result = []
-		sum = 0
+		sum = 0.0
 		for i in 0 ... nums.length
 			sum += nums[i]
 		end
@@ -37,7 +37,7 @@ class {{ class_name }}
 			end
 		else
 			for i in 0 ... nums.length
-				result[i] = nums[i] / sum
+				result[i] = nums[i].to_f / sum
 			end
 		end
 		result
