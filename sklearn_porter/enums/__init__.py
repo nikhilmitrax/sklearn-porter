@@ -25,6 +25,8 @@ class Template(Enum):
     ATTACHED = 'attached'
     COMBINED = 'combined'
     EXPORTED = 'exported'
+    DAG_GOTO = 'dag_goto'
+    PACKED = 'packed'
 
     @classmethod
     def convert(cls, template):

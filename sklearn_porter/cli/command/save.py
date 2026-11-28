@@ -52,7 +52,7 @@ def config(sub_parser):
         '--template',
         type=str,
         required=False,
-        choices=['attached', 'combined', 'exported'],
+        choices=['attached', 'combined', 'exported', 'dag_goto', 'packed'],
         help='The name of the template.'
     )
     parser.add_argument(
@@ -60,6 +60,34 @@ def config(sub_parser):
         type=str,
         required=False,
         help='The directory where the generated files will be saved.'
+    )
+    parser.add_argument(
+        '--compile-mode',
+        type=str,
+        required=False,
+        default=None,
+        choices=['exact', 'certified', 'auto'],
+        help='Optional Born-Again Tree / BaDAG compilation mode for tree ensembles.'
+    )
+    parser.add_argument(
+        '--hard-labels',
+        action='store_true',
+        default=False,
+        help='Optimize for hard-label predict() instead of preserving predict_proba.'
+    )
+    parser.add_argument(
+        '--proba-eps',
+        type=float,
+        required=False,
+        default=0.02,
+        help='Max L_inf probability error tolerance for exact/auto compilation.'
+    )
+    parser.add_argument(
+        '--eta',
+        type=float,
+        required=False,
+        default=0.05,
+        help='Confidence margin for certified CP-SAT compilation.'
     )
 
     for fn in (arg_skip_warnings, arg_debug, arg_help):
@@ -74,7 +102,16 @@ def main(args: Dict, silent: bool = False):
 
     path = Path(args.get('model'))
     mdl = load_model(path, args.get('skip_warnings', False))
-    est = Estimator(mdl)
+
+    compile_mode = args.get('compile_mode')
+    compile_options = None
+    if compile_mode is not None:
+        compile_options = dict(
+            preserve_proba=not bool(args.get('hard_labels', False)),
+            proba_eps=float(args.get('proba_eps', 0.02)),
+            eta=float(args.get('eta', 0.05)),
+        )
+    est = Estimator(mdl, compile_mode=compile_mode, compile_options=compile_options)
 
     if args.get('language'):
         est.language = args.get('language')

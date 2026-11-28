@@ -1,4 +1,5 @@
 from sklearn_porter.Estimator import Estimator, make, port, save, show, test
+from sklearn_porter.compiler import CompilationReport, compile_ensemble
 from sklearn_porter import meta
 from sklearn_porter.utils import options
 

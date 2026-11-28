@@ -46,6 +46,8 @@ class Estimator:
         template: Optional[Union[str, enum.Template]] = None,
         class_name: Optional[str] = None,
         converter: Optional[Callable[[object], str]] = None,
+        compile_mode: Optional[str] = None,
+        compile_options: Optional[Dict] = None,
     ):
         """
         Validate and coordinate the passed estimator for transpiling.
@@ -61,6 +63,13 @@ class Estimator:
         converter : Callable
             Change the default converter of all floating numbers from the model
             data. By default a simple string cast `str(value)` will be used.
+        compile_mode : Optional[str] (default: None)
+            Optional Born-Again Tree / BaDAG compilation tier for supported
+            tree ensembles (`'exact'`, `'certified'`, `'auto'`). When None,
+            preserves standard uncompiled porting behavior.
+        compile_options : Optional[Dict] (default: None)
+            Optional keyword arguments forwarded to `compile_ensemble(...)`
+            (e.g., `X_calib`, `preserve_proba`, `objective`, `proba_eps`, `eta`).
         """
         L.remove()  # remove basic logger
         logging_level = options.get('logging.level')
@@ -73,6 +82,10 @@ class Estimator:
         L.debug('Python: v{}'.format(self.python_version))
         L.debug('Package: scikit-learn: v{}'.format(sklearn_version))
         L.debug('Package: sklearn-porter: v{}'.format(self.porter_version))
+
+        self.compile_mode = compile_mode
+        self.compile_options = dict(compile_options) if compile_options else {}
+        self.compilation_report = None
 
         self.estimator = estimator  # see @estimator.setter
 
@@ -92,7 +105,76 @@ class Estimator:
     @estimator.setter
     def estimator(self, estimator: BaseEstimator):
         orig_est = self._extract_est(estimator)
-        self._estimator = self._load_est(orig_est)
+        self.compilation_report = None
+        if self.compile_mode is not None:
+            self._estimator, self.compilation_report = self._load_compiled_est(
+                orig_est, self.compile_mode, self.compile_options
+            )
+        else:
+            self._estimator = self._load_est(orig_est)
+
+    @staticmethod
+    def _load_compiled_est(orig_est, compile_mode: str, compile_options: Dict):
+        """Compile a supported tree ensemble into a BaDAG or FactoredEnsembleDAG exporter."""
+        name = orig_est.__class__.__qualname__
+        if name not in ('RandomForestClassifier', 'ExtraTreesClassifier'):
+            msg = (
+                'Compilation mode `{}` is currently only supported for '
+                'RandomForestClassifier and ExtraTreesClassifier (got `{}`).'
+            ).format(compile_mode, name)
+            raise exception.NotSupportedYetError(msg)
+
+        from sklearn_porter.compiler import (
+            CompiledTreeDAG,
+            FactoredEnsembleDAG,
+            compile_ensemble,
+        )
+
+        compiled, report = compile_ensemble(
+            orig_est, mode=compile_mode, **compile_options
+        )
+        if isinstance(compiled, CompiledTreeDAG):
+            from sklearn_porter.estimator.DecisionTreeClassifier import (
+                DecisionTreeClassifier,
+            )
+
+            return DecisionTreeClassifier.from_compiled_dag(orig_est, compiled), report
+
+        if isinstance(compiled, FactoredEnsembleDAG):
+            from sklearn_porter.estimator.RandomForestClassifier import (
+                RandomForestClassifier,
+            )
+
+            return RandomForestClassifier.from_compiled_forest(orig_est, compiled), report
+
+        raise exception.NotSupportedYetError(
+            'Unexpected compiled model type `{}`.'.format(type(compiled).__name__)
+        )
+
+    def _supports(
+        self,
+        language: Optional[Union[str, enum.Language]] = None,
+        template: Optional[Union[str, enum.Template]] = None,
+        method: Optional[Union[str, enum.Method]] = None,
+    ) -> bool:
+        support = getattr(self._estimator, 'SUPPORT', None)
+        if support is None:
+            return False
+        if not (language or template or method):
+            return True
+        if language:
+            language = enum.Language.convert(language)
+            if language in support:
+                if not template:
+                    return True
+                template = enum.Template.convert(template)
+                if template in support[language]:
+                    if not method:
+                        return True
+                    method = enum.Method.convert(method)
+                    if method in support[language][template]:
+                        return True
+        return False
 
     @property
     def language(self) -> str:
@@ -101,7 +183,7 @@ class Estimator:
     @language.setter
     def language(self, language: Union[str, enum.Language]):
         language = enum.Language.convert(language)
-        if can(self.estimator, language):
+        if self._supports(language=language):
             self._language = language
         else:
             name = self._estimator.estimator_name
@@ -117,7 +199,7 @@ class Estimator:
     @template.setter
     def template(self, name: Union[str, enum.Template]):
         template = enum.Template.convert(name)
-        if can(self.estimator, self.language, template):
+        if self._supports(language=self._language, template=template):
             self._template = template
         else:
             name = self._estimator.estimator_name
@@ -504,9 +586,7 @@ class Estimator:
         template: Optional[Union[str, enum.Template]] = None,
         method: Optional[Union[str, enum.Method]] = None
     ) -> bool:
-        return can(
-            self.estimator, language=language, template=template, method=method
-        )
+        return self._supports(language=language, template=template, method=method)
 
     @decorator.alias('export')
     def port(self, to_json: bool = False, **kwargs) -> Union[str, Tuple[str]]:
@@ -1099,14 +1179,18 @@ def port(
     template: Optional[Union[str, enum.Template]] = None,
     class_name: Optional[str] = None,
     converter: Optional[Callable[[object], str]] = None,
-    to_json: bool = False
+    to_json: bool = False,
+    compile_mode: Optional[str] = None,
+    compile_options: Optional[Dict] = None,
 ) -> Union[str, Tuple[str]]:
     return Estimator(
         estimator,
         language=language,
         template=template,
         class_name=class_name,
-        converter=converter
+        converter=converter,
+        compile_mode=compile_mode,
+        compile_options=compile_options,
     ).port(to_json)
 
 
@@ -1118,13 +1202,17 @@ def save(
     converter: Optional[Callable[[object], str]] = None,
     directory: Optional[Union[str, Path]] = None,
     to_json: bool = False,
+    compile_mode: Optional[str] = None,
+    compile_options: Optional[Dict] = None,
 ) -> Union[str, Tuple[str, str]]:
     return Estimator(
         estimator,
         language=language,
         template=template,
         class_name=class_name,
-        converter=converter
+        converter=converter,
+        compile_mode=compile_mode,
+        compile_options=compile_options,
     ).save(directory=directory, to_json=to_json)
 
 
@@ -1139,7 +1227,9 @@ def make(
     directory: Optional[Union[str, Path]] = None,
     delete_created_files: bool = True,
     check_dependencies: bool = True,
-    shell_executable: str = '/bin/bash'
+    shell_executable: str = '/bin/bash',
+    compile_mode: Optional[str] = None,
+    compile_options: Optional[Dict] = None,
 ) -> Union[Tuple[np.int64, np.ndarray], Tuple[np.ndarray, np.ndarray],
            Tuple[np.ndarray, None]]:
     return Estimator(
@@ -1147,7 +1237,9 @@ def make(
         language=language,
         template=template,
         class_name=class_name,
-        converter=converter
+        converter=converter,
+        compile_mode=compile_mode,
+        compile_options=compile_options,
     ).make(
         x,
         n_jobs=n_jobs,
@@ -1168,14 +1260,18 @@ def test(
     n_jobs: Union[bool, int] = True,
     directory: Optional[Union[str, Path]] = None,
     delete_created_files: bool = True,
-    normalize: bool = True
+    normalize: bool = True,
+    compile_mode: Optional[str] = None,
+    compile_options: Optional[Dict] = None,
 ) -> float:
     return Estimator(
         estimator,
         language=language,
         template=template,
         class_name=class_name,
-        converter=converter
+        converter=converter,
+        compile_mode=compile_mode,
+        compile_options=compile_options,
     ).test(
         x,
         n_jobs=n_jobs,
