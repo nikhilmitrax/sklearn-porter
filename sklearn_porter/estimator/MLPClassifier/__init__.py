@@ -6,8 +6,7 @@ import numpy as np
 from loguru import logger as L
 
 # scikit-learn
-from sklearn.neural_network.multilayer_perceptron import \
-    MLPClassifier as MLPClassifierClass
+from sklearn.neural_network import MLPClassifier as MLPClassifierClass
 
 # sklearn-porter
 from sklearn_porter import enums as enum

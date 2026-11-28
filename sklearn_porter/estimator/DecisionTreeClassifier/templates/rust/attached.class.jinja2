@@ -1,0 +1,224 @@
+{% extends 'base.attached.class' %}
+
+{% block content %}
+#![allow(non_snake_case, non_camel_case_types, dead_code, unused_variables)]
+
+use std::convert::TryInto;
+
+const N_FEATURES: usize = {{ n_features }};
+const N_CLASSES: usize = {{ n_classes }};
+
+type NodeIdx = {{ rust_idx_type }};
+const LEAF_PURE: NodeIdx = NodeIdx::MAX;
+{% if not rust_all_pure %}
+const LEAF_IMPURE: NodeIdx = NodeIdx::MAX - 1;
+{% endif %}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct Node(f32, NodeIdx, NodeIdx, NodeIdx); // (threshold, feature, right_or_leaf, left)
+
+static NODES: [Node; {{ rust_n_nodes }}] = [
+{{ rust_nodes }}
+];
+{% if not rust_all_pure %}
+
+static LEAF_PROBAS: [[f64; N_CLASSES]; {{ rust_n_impure_leaves }}] = [
+{{ rust_leaf_probas }}
+];
+{% endif %}
+
+pub struct {{ class_name }};
+
+impl {{ class_name }} {
+    pub const N_FEATURES: usize = N_FEATURES;
+    pub const N_CLASSES: usize = N_CLASSES;
+
+    #[inline(always)]
+    fn find_max(nums: &[f64; N_CLASSES]) -> usize {
+        let mut idx = 0usize;
+        let mut best = nums[0];
+        let mut i = 1usize;
+        while i < N_CLASSES {
+            if nums[i] > best {
+                best = nums[i];
+                idx = i;
+            }
+            i += 1;
+        }
+        idx
+    }
+
+    #[inline(always)]
+    fn traverse_f32(features: &[f32; N_FEATURES]) -> Node {
+        // SAFETY: All feature indices, child indices, class indices, and leaf
+        // table indices are verified in-bounds at transpile time.
+        unsafe {
+            let base = NODES.as_ptr();
+            let mut idx: usize = 0;
+            loop {
+                let node = *base.add(idx);
+                {% if rust_all_pure %}
+                if node.1 == LEAF_PURE {
+                    return node;
+                }
+                {% else %}
+                if node.1 >= LEAF_IMPURE {
+                    return node;
+                }
+                {% endif %}
+                let val = *features.get_unchecked(node.1 as usize);
+                idx = if val <= node.0 { node.3 as usize } else { node.2 as usize };
+            }
+        }
+    }
+
+    #[inline]
+    pub fn predict_f32_array(&self, features: &[f32; N_FEATURES]) -> usize {
+        let leaf = Self::traverse_f32(features);
+        {% if rust_all_pure %}
+        leaf.2 as usize
+        {% else %}
+        if leaf.1 == LEAF_PURE {
+            leaf.2 as usize
+        } else {
+            // SAFETY: leaf.2 is a verified index into LEAF_PROBAS.
+            let probs = unsafe { LEAF_PROBAS.get_unchecked(leaf.2 as usize) };
+            Self::find_max(probs)
+        }
+        {% endif %}
+    }
+
+    #[inline]
+    pub fn predict_proba_f32_array(&self, features: &[f32; N_FEATURES]) -> [f64; N_CLASSES] {
+        let leaf = Self::traverse_f32(features);
+        {% if rust_all_pure %}
+        let mut probas = [0.0_f64; N_CLASSES];
+        probas[leaf.2 as usize] = 1.0;
+        probas
+        {% else %}
+        if leaf.1 == LEAF_PURE {
+            let mut probas = [0.0_f64; N_CLASSES];
+            probas[leaf.2 as usize] = 1.0;
+            probas
+        } else {
+            // SAFETY: leaf.2 is a verified index into LEAF_PROBAS.
+            unsafe { *LEAF_PROBAS.get_unchecked(leaf.2 as usize) }
+        }
+        {% endif %}
+    }
+
+    #[inline]
+    pub fn predict_f32(&self, features: &[f32]) -> usize {
+        assert!(
+            features.len() >= N_FEATURES,
+            "Expected at least {} features, got {}",
+            N_FEATURES,
+            features.len()
+        );
+        let x: &[f32; N_FEATURES] = features[..N_FEATURES].try_into().unwrap();
+        self.predict_f32_array(x)
+    }
+
+    #[inline]
+    pub fn predict_proba_f32(&self, features: &[f32]) -> [f64; N_CLASSES] {
+        assert!(
+            features.len() >= N_FEATURES,
+            "Expected at least {} features, got {}",
+            N_FEATURES,
+            features.len()
+        );
+        let x: &[f32; N_FEATURES] = features[..N_FEATURES].try_into().unwrap();
+        self.predict_proba_f32_array(x)
+    }
+
+    #[inline]
+    pub fn predict(&self, features: &[f64]) -> usize {
+        assert!(
+            features.len() >= N_FEATURES,
+            "Expected at least {} features, got {}",
+            N_FEATURES,
+            features.len()
+        );
+        let mut x = [0.0_f32; N_FEATURES];
+        let mut i = 0usize;
+        while i < N_FEATURES {
+            x[i] = features[i] as f32;
+            i += 1;
+        }
+        self.predict_f32_array(&x)
+    }
+
+    #[inline]
+    pub fn predict_proba(&self, features: &[f64]) -> [f64; N_CLASSES] {
+        assert!(
+            features.len() >= N_FEATURES,
+            "Expected at least {} features, got {}",
+            N_FEATURES,
+            features.len()
+        );
+        let mut x = [0.0_f32; N_FEATURES];
+        let mut i = 0usize;
+        while i < N_FEATURES {
+            x[i] = features[i] as f32;
+            i += 1;
+        }
+        self.predict_proba_f32_array(&x)
+    }
+
+    #[inline]
+    pub fn predict_batch_f32(&self, batch: &[f32]) -> Vec<usize> {
+        assert!(
+            batch.len() % N_FEATURES == 0,
+            "Batch length {} must be a multiple of N_FEATURES ({})",
+            batch.len(),
+            N_FEATURES
+        );
+        let n_samples = batch.len() / N_FEATURES;
+        let mut out = Vec::with_capacity(n_samples);
+        let mut off = 0usize;
+        while off < batch.len() {
+            let x: &[f32; N_FEATURES] = batch[off..off + N_FEATURES].try_into().unwrap();
+            out.push(self.predict_f32_array(x));
+            off += N_FEATURES;
+        }
+        out
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.len() != N_FEATURES {
+        eprintln!("You have to pass {} features.", N_FEATURES);
+        std::process::exit(1);
+    }
+
+    let mut features = [0.0_f32; N_FEATURES];
+    for (i, arg) in args.iter().enumerate() {
+        features[i] = arg.parse::<f64>().expect("Invalid feature value") as f32;
+    }
+
+    let clf = {{ class_name }};
+    let probabilities = clf.predict_proba_f32_array(&features);
+    let prediction = {{ class_name }}::find_max(&probabilities);
+
+    {% if is_test or to_json %}
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(64 + N_CLASSES * 24);
+    let _ = write!(out, {% raw %}"{{\"predict\": {}, \"predict_proba\": ["{% endraw %}, prediction);
+    for (i, &p) in probabilities.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{}", p);
+    }
+    out.push_str("]}");
+    println!("{}", out);
+    {% else %}
+    println!("Predicted class: #{}", prediction);
+    for (i, &p) in probabilities.iter().enumerate() {
+        println!("Probability of class #{}: {:.6}", i, p);
+    }
+    {% endif %}
+}
+{% endblock %}

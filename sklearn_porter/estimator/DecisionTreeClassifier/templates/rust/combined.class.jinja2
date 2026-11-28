@@ -1,0 +1,155 @@
+{% extends 'base.combined.class' %}
+
+{% block content %}
+#![allow(non_snake_case, non_camel_case_types, dead_code, unused_variables)]
+
+use std::convert::TryInto;
+
+const N_FEATURES: usize = {{ n_features }};
+const N_CLASSES: usize = {{ n_classes }};
+
+pub struct {{ class_name }};
+
+impl {{ class_name }} {
+    pub const N_FEATURES: usize = N_FEATURES;
+    pub const N_CLASSES: usize = N_CLASSES;
+
+    #[inline(always)]
+    fn find_max(nums: &[f64; N_CLASSES]) -> usize {
+        let mut idx = 0usize;
+        let mut best = nums[0];
+        let mut i = 1usize;
+        while i < N_CLASSES {
+            if nums[i] > best {
+                best = nums[i];
+                idx = i;
+            }
+            i += 1;
+        }
+        idx
+    }
+
+    #[inline]
+    pub fn predict_proba_f32_array(&self, features: &[f32; N_FEATURES]) -> [f64; N_CLASSES] {
+{{ rust_proba_body }}
+    }
+
+    #[inline]
+    pub fn predict_f32_array(&self, features: &[f32; N_FEATURES]) -> usize {
+{{ rust_predict_body }}
+    }
+
+    #[inline]
+    pub fn predict_f32(&self, features: &[f32]) -> usize {
+        assert!(
+            features.len() >= N_FEATURES,
+            "Expected at least {} features, got {}",
+            N_FEATURES,
+            features.len()
+        );
+        let x: &[f32; N_FEATURES] = features[..N_FEATURES].try_into().unwrap();
+        self.predict_f32_array(x)
+    }
+
+    #[inline]
+    pub fn predict_proba_f32(&self, features: &[f32]) -> [f64; N_CLASSES] {
+        assert!(
+            features.len() >= N_FEATURES,
+            "Expected at least {} features, got {}",
+            N_FEATURES,
+            features.len()
+        );
+        let x: &[f32; N_FEATURES] = features[..N_FEATURES].try_into().unwrap();
+        self.predict_proba_f32_array(x)
+    }
+
+    #[inline]
+    pub fn predict(&self, features: &[f64]) -> usize {
+        assert!(
+            features.len() >= N_FEATURES,
+            "Expected at least {} features, got {}",
+            N_FEATURES,
+            features.len()
+        );
+        let mut x = [0.0_f32; N_FEATURES];
+        let mut i = 0usize;
+        while i < N_FEATURES {
+            x[i] = features[i] as f32;
+            i += 1;
+        }
+        self.predict_f32_array(&x)
+    }
+
+    #[inline]
+    pub fn predict_proba(&self, features: &[f64]) -> [f64; N_CLASSES] {
+        assert!(
+            features.len() >= N_FEATURES,
+            "Expected at least {} features, got {}",
+            N_FEATURES,
+            features.len()
+        );
+        let mut x = [0.0_f32; N_FEATURES];
+        let mut i = 0usize;
+        while i < N_FEATURES {
+            x[i] = features[i] as f32;
+            i += 1;
+        }
+        self.predict_proba_f32_array(&x)
+    }
+
+    #[inline]
+    pub fn predict_batch_f32(&self, batch: &[f32]) -> Vec<usize> {
+        assert!(
+            batch.len() % N_FEATURES == 0,
+            "Batch length {} must be a multiple of N_FEATURES ({})",
+            batch.len(),
+            N_FEATURES
+        );
+        let n_samples = batch.len() / N_FEATURES;
+        let mut out = Vec::with_capacity(n_samples);
+        let mut off = 0usize;
+        while off < batch.len() {
+            let x: &[f32; N_FEATURES] = batch[off..off + N_FEATURES].try_into().unwrap();
+            out.push(self.predict_f32_array(x));
+            off += N_FEATURES;
+        }
+        out
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.len() != N_FEATURES {
+        eprintln!("You have to pass {} features.", N_FEATURES);
+        std::process::exit(1);
+    }
+
+    let mut features = [0.0_f32; N_FEATURES];
+    for (i, arg) in args.iter().enumerate() {
+        features[i] = arg.parse::<f64>().expect("Invalid feature value") as f32;
+    }
+
+    let clf = {{ class_name }};
+    let probabilities = clf.predict_proba_f32_array(&features);
+    let prediction = {{ class_name }}::find_max(&probabilities);
+
+    {% if is_test or to_json %}
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(64 + N_CLASSES * 24);
+    let _ = write!(out, {% raw %}"{{\"predict\": {}, \"predict_proba\": ["{% endraw %}, prediction);
+    for (i, &p) in probabilities.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{}", p);
+    }
+    out.push_str("]}");
+    println!("{}", out);
+    {% else %}
+    println!("Predicted class: #{}", prediction);
+    for (i, &p) in probabilities.iter().enumerate() {
+        println!("Probability of class #{}: {:.6}", i, p);
+    }
+    {% endif %}
+}
+{% endblock %}

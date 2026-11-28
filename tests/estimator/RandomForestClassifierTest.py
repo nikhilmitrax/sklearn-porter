@@ -16,7 +16,7 @@ from tests.EstimatorTest import tmp_root_dir  # fixture
 
 
 @pytest.mark.parametrize('template', ['attached', 'combined', 'exported'])
-@pytest.mark.parametrize('language', ['c', 'go', 'java', 'js', 'php', 'ruby'])
+@pytest.mark.parametrize('language', ['c', 'go', 'java', 'js', 'php', 'ruby', 'rust'])
 @pytest.mark.parametrize('dataset', DATASETS, ids=lambda x: x.name)
 @pytest.mark.parametrize('n_estimators', [3, 30, 90])
 @pytest.mark.parametrize('max_depth', [2, 20, 40])

@@ -1,0 +1,57 @@
+{% extends 'base.combined.class' %}
+
+{% block content %}
+#![allow(non_snake_case, non_camel_case_types, dead_code, unused_variables)]
+
+use std::convert::TryInto;
+
+const N_FEATURES: usize = {{ n_features }};
+const N_CLASSES: usize = {{ n_classes }};
+const N_ESTIMATORS: usize = {{ n_estimators }};
+
+pub struct {{ class_name }};
+
+impl {{ class_name }} {
+    pub const N_FEATURES: usize = N_FEATURES;
+    pub const N_CLASSES: usize = N_CLASSES;
+    pub const N_ESTIMATORS: usize = N_ESTIMATORS;
+
+    {{ method }}
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.len() != N_FEATURES {
+        eprintln!("You have to pass {} features.", N_FEATURES);
+        std::process::exit(1);
+    }
+
+    let mut features = [0.0_f32; N_FEATURES];
+    for (i, arg) in args.iter().enumerate() {
+        features[i] = arg.parse::<f64>().expect("Invalid feature value") as f32;
+    }
+
+    let clf = {{ class_name }};
+    let probabilities = clf.predict_proba_f32_array(&features);
+    let prediction = {{ class_name }}::find_max(&probabilities);
+
+    {% if is_test or to_json %}
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(64 + N_CLASSES * 24);
+    let _ = write!(out, {% raw %}"{{\"predict\": {}, \"predict_proba\": ["{% endraw %}, prediction);
+    for (i, &p) in probabilities.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{}", p);
+    }
+    out.push_str("]}");
+    println!("{}", out);
+    {% else %}
+    println!("Predicted class: #{}", prediction);
+    for (i, &p) in probabilities.iter().enumerate() {
+        println!("Probability of class #{}: {:.6}", i, p);
+    }
+    {% endif %}
+}
+{% endblock %}

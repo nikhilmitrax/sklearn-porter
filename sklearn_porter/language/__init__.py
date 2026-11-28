@@ -6,6 +6,7 @@ from sklearn_porter.language.java import Java
 from sklearn_porter.language.js import JavaScript
 from sklearn_porter.language.php import PHP
 from sklearn_porter.language.ruby import Ruby
+from sklearn_porter.language.rust import Rust
 
 LANGUAGES = OrderedDict(
     {
@@ -14,8 +15,9 @@ LANGUAGES = OrderedDict(
         Java.KEY: Java,
         JavaScript.KEY: JavaScript,
         PHP.KEY: PHP,
-        Ruby.KEY: Ruby
+        Ruby.KEY: Ruby,
+        Rust.KEY: Rust
     }
 )
 
-__all__ = ['C', 'Go', 'Java', 'JavaScript', 'PHP', 'Ruby', 'LANGUAGES']
+__all__ = ['C', 'Go', 'Java', 'JavaScript', 'PHP', 'Ruby', 'Rust', 'LANGUAGES']

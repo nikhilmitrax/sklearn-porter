@@ -20,7 +20,7 @@ This table gives an overview over all supported combinations of estimators, prog
 <table>
   <tr>
     <th rowspan="2"></th>
-    <th colspan="18">Programming language</th>
+    <th colspan="21">Programming language</th>
   </tr>
   <tr align="center">
     <th colspan="3">C</th>
@@ -29,6 +29,7 @@ This table gives an overview over all supported combinations of estimators, prog
     <th colspan="3">JS</th>
     <th colspan="3">PHP</th>
     <th colspan="3">Ruby</th>
+    <th colspan="3">Rust</th>
   </tr>
   <tr align="center">
     <td align="left">
@@ -52,6 +53,9 @@ This table gives an overview over all supported combinations of estimators, prog
     <td>✓</td>
     <td>✓</td>
     <td>×</td>
+    <td></td>
+    <td></td>
+    <td></td>
   </tr>
   <tr align="center">
     <td align="left">
@@ -75,6 +79,9 @@ This table gives an overview over all supported combinations of estimators, prog
     <td>✓</td>
     <td>✓</td>
     <td>×</td>
+    <td></td>
+    <td></td>
+    <td></td>
   </tr>
   <tr align="center">
     <td align="left">
@@ -98,6 +105,9 @@ This table gives an overview over all supported combinations of estimators, prog
     <td>✓</td>
     <td>✓</td>
     <td>×</td>
+    <td></td>
+    <td></td>
+    <td></td>
   </tr>
   <tr align="center">
     <td align="left">
@@ -121,6 +131,9 @@ This table gives an overview over all supported combinations of estimators, prog
     <td>✓ᴾ</td>
     <td>✓ᴾ</td>
     <td>✓ᴾ</td>
+    <td>✓ᴾ</td>
+    <td>✓ᴾ</td>
+    <td>✓ᴾ</td>
   </tr>
   <tr align="center">
     <td align="left">
@@ -128,10 +141,10 @@ This table gives an overview over all supported combinations of estimators, prog
     </td>
     <td></td>
     <td></td>
-    <td></td>
-    <td>×</td>
     <td>✓ᴾ</td>
     <td>×</td>
+    <td>✓ᴾ</td>
+    <td>×</td>
     <td>×</td>
     <td>✓ᴾ</td>
     <td>✓ᴾ</td>
@@ -144,6 +157,9 @@ This table gives an overview over all supported combinations of estimators, prog
     <td></td>
     <td></td>
     <td></td>
+    <td>✓ᴾ</td>
+    <td>✓ᴾ</td>
+    <td>✓ᴾ</td>
   </tr>
   <tr align="center">
     <td align="left">
@@ -151,10 +167,10 @@ This table gives an overview over all supported combinations of estimators, prog
     </td>
     <td></td>
     <td></td>
-    <td></td>
-    <td>×</td>
     <td>✓ᴾ</td>
     <td>×</td>
+    <td>✓ᴾ</td>
+    <td>×</td>
     <td>×</td>
     <td>✓ᴾ</td>
     <td>✓ᴾ</td>
@@ -167,6 +183,9 @@ This table gives an overview over all supported combinations of estimators, prog
     <td></td>
     <td></td>
     <td></td>
+    <td>✓ᴾ</td>
+    <td>✓ᴾ</td>
+    <td>✓ᴾ</td>
   </tr>
   <tr align="center">
     <td align="left">
@@ -184,6 +203,9 @@ This table gives an overview over all supported combinations of estimators, prog
     <td>✓ᴾ</td>
     <td>✓ᴾ</td>
     <td>✓ᴾ</td>
+    <td></td>
+    <td></td>
+    <td></td>
     <td></td>
     <td></td>
     <td></td>
@@ -213,6 +235,9 @@ This table gives an overview over all supported combinations of estimators, prog
     <td>✓ᴾ</td>
     <td>✓ᴾ</td>
     <td>×</td>
+    <td></td>
+    <td></td>
+    <td></td>
   </tr>
   <tr align="center">
     <td align="left">
@@ -230,6 +255,9 @@ This table gives an overview over all supported combinations of estimators, prog
     <td>✓ᴾ</td>
     <td>✓ᴾ</td>
     <td>×</td>
+    <td></td>
+    <td></td>
+    <td></td>
     <td></td>
     <td></td>
     <td></td>
@@ -259,6 +287,9 @@ This table gives an overview over all supported combinations of estimators, prog
     <td></td>
     <td></td>
     <td></td>
+    <td></td>
+    <td></td>
+    <td></td>
   </tr>
   <tr align="center">
     <td align="left">
@@ -276,6 +307,9 @@ This table gives an overview over all supported combinations of estimators, prog
     <td>✓ᴾ</td>
     <td>✓ᴾ</td>
     <td>×</td>
+    <td></td>
+    <td></td>
+    <td></td>
     <td></td>
     <td></td>
     <td></td>
@@ -305,6 +339,9 @@ This table gives an overview over all supported combinations of estimators, prog
     <td></td>
     <td></td>
     <td></td>
+    <td></td>
+    <td></td>
+    <td></td>
   </tr>
   <tr align="center">
     <td rowspan="2"></td>
@@ -326,9 +363,12 @@ This table gives an overview over all supported combinations of estimators, prog
     <td>ᴀ</td>
     <td>ᴇ</td>
     <td>ᴄ</td>
+    <td>ᴀ</td>
+    <td>ᴇ</td>
+    <td>ᴄ</td>
   </tr>
   <tr>
-    <th colspan="18">Template</th>
+    <th colspan="21">Template</th>
   </tr>
 </table>
 
@@ -470,6 +510,49 @@ For further processing you can pass the result to another applications, e.g. [Ug
 
 ```bash
 porter port estimator.joblib -l js -t attached | uglifyjs --compress -o estimator.min.js
+```
+
+### Rust Random Forest Optimizations
+
+For `RandomForestClassifier` and `ExtraTreesClassifier` targeting Rust (`language='rust'`), you can choose between **100% lossless exact** engines and **opt-in approximate/distilled** engines via the `optimization` parameter:
+
+```python
+from sklearn.datasets import load_digits
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.model_selection import train_test_split
+from sklearn_porter import Estimator
+
+X, y = load_digits(return_X_y=True)
+X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
+clf = RandomForestClassifier(n_estimators=100, random_state=42).fit(X_train, y_train)
+
+# 1. 100% Exact (default for `template='attached'`):
+#    Auto-selects Fused Cumulative-Bucket SIMD QuickScorer (`quickscorer`) or
+#    L1-resident Hot-Root Eytzinger + exact early exit (`eytzinger`), 0.0 MAE.
+src_exact = Estimator(clf, language='rust', template='attached', optimization='exact').port()
+
+# 2. Approximate / Distilled (opt-in, requires `calibration_data=X_train`):
+#    - 'distill_auto'      : Born-Again Single Tree if validation fidelity >= target_fidelity,
+#                            else branchless Oblivious Trees adaptively sized (8..64 trees) to target_fidelity
+#    - 'distill_tree'      : Born-Again Single Decision Tree (~2-7 ns/sample on simple datasets)
+#    - 'distill_oblivious' : Branchless bit-packed Symmetric Trees + L1 LUT (~30-180 ns/sample)
+#    - 'distill_mlp'       : Tiny ReLU MLP trained on soft teacher probabilities
+#    - 'early_exit'        : Greedy tree ordering + Beta-Binomial confidence cascade (~99%+ fidelity)
+#    - 'prune'             : Sparse weighted sub-forest (Greedy-KL/MSE) + exact weight-dominance exit
+src_fast = Estimator(
+    clf,
+    language='rust',
+    template='attached',
+    optimization='distill_auto',
+    calibration_data=X_train,
+    target_fidelity=0.97,
+).port()
+```
+
+Exact modes (`exact`, `quickscorer`, `eytzinger`, `standard`) are also selectable from the CLI via `--optimization`:
+
+```bash
+porter port estimator.joblib -l rust -t attached -o quickscorer > estimator.rs
 ```
 
 ## Known Issues

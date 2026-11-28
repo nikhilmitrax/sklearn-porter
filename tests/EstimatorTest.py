@@ -130,11 +130,18 @@ def test_show_output():
     assert 'DecisionTreeClassifier' in table
     assert 'Java' in table
     assert 'JavaScript' in table
+    assert 'Rust' in table
 
     table = show(language='c')
     assert 'DecisionTreeClassifier' in table
     assert 'Java' not in table
     assert 'JavaScript' not in table
+    assert 'Rust' not in table
+
+    table = show(language='rust')
+    assert 'RandomForestClassifier' in table
+    assert 'Rust' in table
+    assert 'Java' not in table
 
 
 def test_optional_kwargs(fitted_tree):
@@ -452,7 +459,7 @@ def test_make_the_inputs_outputs(
 
 
 @pytest.mark.parametrize('template', ['attached', 'combined', 'exported'])
-@pytest.mark.parametrize('language', ['c', 'go', 'java', 'js', 'php', 'ruby'])
+@pytest.mark.parametrize('language', ['c', 'go', 'java', 'js', 'php', 'ruby', 'rust'])
 @pytest.mark.parametrize('dataset', DATASETS, ids=lambda x: x.name)
 @pytest.mark.parametrize('candidate', CLASSIFIERS, ids=lambda x: x.name)
 def test_regressions_of_classifiers(

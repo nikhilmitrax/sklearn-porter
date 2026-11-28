@@ -45,6 +45,7 @@ class Language(Enum):
     JS = JavaScript
     PHP = PHP
     RUBY = Ruby
+    RUST = Rust
 
     @classmethod
     def convert(cls, language):
