@@ -48,6 +48,10 @@ class Estimator:
         converter: Optional[Callable[[object], str]] = None,
         compile_mode: Optional[str] = None,
         compile_options: Optional[Dict] = None,
+        optimization: Optional[str] = None,
+        calibration_data: Optional[np.ndarray] = None,
+        target_fidelity: Optional[float] = None,
+        optimization_kwargs: Optional[Dict] = None,
     ):
         """
         Validate and coordinate the passed estimator for transpiling.
@@ -70,6 +74,21 @@ class Estimator:
         compile_options : Optional[Dict] (default: None)
             Optional keyword arguments forwarded to `compile_ensemble(...)`
             (e.g., `X_calib`, `preserve_proba`, `objective`, `proba_eps`, `eta`).
+        optimization : Optional[str]
+            Optional Rust optimization strategy for `RandomForestClassifier` /
+            `ExtraTreesClassifier`. Exact (100% lossless) modes: `'exact'`,
+            `'quickscorer'`, `'eytzinger'`, `'standard'`. Approximate/distilled
+            modes (require `calibration_data`): `'early_exit'`, `'prune'`,
+            `'distill_auto'`, `'distill_tree'`, `'distill_oblivious'`,
+            `'distill_mlp'`.
+        calibration_data : Optional[np.ndarray]
+            Training/calibration feature matrix `(n_samples, n_features)` used by
+            approximate/distilled Rust optimization modes or BaDAG compilation.
+        target_fidelity : Optional[float]
+            Target teacher-agreement fidelity (e.g. `0.97` or `0.99`) used by
+            `'distill_auto'`, `'early_exit'`, or BaDAG compilation.
+        optimization_kwargs : Optional[Dict]
+            Fine-grained tuning parameters for the selected optimization mode.
         """
         L.remove()  # remove basic logger
         logging_level = options.get('logging.level')
@@ -97,6 +116,10 @@ class Estimator:
         self.template = either_or(template, self._estimator.DEFAULT_TEMPLATE)
         self.class_name = either_or(class_name, self._estimator.estimator_name)
         self.converter = either_or(converter, lambda x: str(x))
+        self.optimization = optimization
+        self.calibration_data = calibration_data
+        self.target_fidelity = target_fidelity
+        self.optimization_kwargs = optimization_kwargs
 
     @property
     def estimator(self):
@@ -226,6 +249,65 @@ class Estimator:
     def converter(self, converter: Callable[[object], str]):
         self._converter = converter
 
+    @property
+    def optimization(self) -> Optional[str]:
+        return self._optimization
+
+    @optimization.setter
+    def optimization(self, optimization: Optional[str]):
+        self._optimization = optimization
+
+    @property
+    def calibration_data(self) -> Optional[np.ndarray]:
+        return self._calibration_data
+
+    @calibration_data.setter
+    def calibration_data(self, calibration_data: Optional[np.ndarray]):
+        self._calibration_data = calibration_data
+
+    @property
+    def target_fidelity(self) -> Optional[float]:
+        return self._target_fidelity
+
+    @target_fidelity.setter
+    def target_fidelity(self, target_fidelity: Optional[float]):
+        self._target_fidelity = target_fidelity
+
+    @property
+    def optimization_kwargs(self) -> Optional[Dict]:
+        return self._optimization_kwargs
+
+    @optimization_kwargs.setter
+    def optimization_kwargs(self, optimization_kwargs: Optional[Dict]):
+        self._optimization_kwargs = optimization_kwargs
+
+    def _build_opt_kwargs(self) -> Dict:
+        has_opt = any(
+            v is not None
+            for v in (
+                self._optimization,
+                self._calibration_data,
+                self._target_fidelity,
+                self._optimization_kwargs,
+            )
+        )
+        supports_rust_opt = bool(
+            getattr(self._estimator, 'SUPPORTS_RUST_OPTIMIZATION', False)
+        )
+        if has_opt and not (supports_rust_opt and self._language is enum.Language.RUST):
+            raise exception.NotSupportedYetError(
+                'The `optimization` options are only supported for Rust '
+                '`RandomForestClassifier` / `ExtraTreesClassifier`.'
+            )
+        if supports_rust_opt and self._language is enum.Language.RUST:
+            return dict(
+                optimization=self._optimization,
+                calibration_data=self._calibration_data,
+                target_fidelity=self._target_fidelity,
+                optimization_kwargs=self._optimization_kwargs,
+            )
+        return {}
+
     def _check_kwargs(self, kwargs: Dict) -> Dict:
         """
         Check and save optional kwargs arguments internally.
@@ -250,6 +332,14 @@ class Estimator:
                 self.class_name = class_name
         if 'converter' in keys:
             self.converter = kwargs.get('converter')
+        if 'optimization' in keys:
+            self.optimization = kwargs.get('optimization')
+        if 'calibration_data' in keys:
+            self.calibration_data = kwargs.get('calibration_data')
+        if 'target_fidelity' in keys:
+            self.target_fidelity = kwargs.get('target_fidelity')
+        if 'optimization_kwargs' in keys:
+            self.optimization_kwargs = kwargs.get('optimization_kwargs')
         return kwargs
 
     @staticmethod
@@ -603,12 +693,14 @@ class Estimator:
         The transpiled estimator in the target programming language.
         """
         self._check_kwargs(kwargs)
+        opt_kwargs = self._build_opt_kwargs()
         return self._estimator.port(
             language=self._language,
             template=self._template,
             class_name=self.class_name,
             converter=self.converter,
-            to_json=to_json
+            to_json=to_json,
+            **opt_kwargs
         )
 
     @decorator.alias('dump')
@@ -632,6 +724,7 @@ class Estimator:
         The path(s) to the generated file(s).
         """
         self._check_kwargs(kwargs)
+        opt_kwargs = self._build_opt_kwargs()
         return self._estimator.save(
             language=self._language,
             template=self._template,
@@ -639,6 +732,7 @@ class Estimator:
             converter=self.converter,
             directory=directory,
             to_json=to_json,
+            **opt_kwargs
         )
 
     @decorator.alias('predict')
@@ -1182,6 +1276,10 @@ def port(
     to_json: bool = False,
     compile_mode: Optional[str] = None,
     compile_options: Optional[Dict] = None,
+    optimization: Optional[str] = None,
+    calibration_data: Optional[np.ndarray] = None,
+    target_fidelity: Optional[float] = None,
+    optimization_kwargs: Optional[Dict] = None,
 ) -> Union[str, Tuple[str]]:
     return Estimator(
         estimator,
@@ -1191,6 +1289,10 @@ def port(
         converter=converter,
         compile_mode=compile_mode,
         compile_options=compile_options,
+        optimization=optimization,
+        calibration_data=calibration_data,
+        target_fidelity=target_fidelity,
+        optimization_kwargs=optimization_kwargs,
     ).port(to_json)
 
 
@@ -1204,6 +1306,10 @@ def save(
     to_json: bool = False,
     compile_mode: Optional[str] = None,
     compile_options: Optional[Dict] = None,
+    optimization: Optional[str] = None,
+    calibration_data: Optional[np.ndarray] = None,
+    target_fidelity: Optional[float] = None,
+    optimization_kwargs: Optional[Dict] = None,
 ) -> Union[str, Tuple[str, str]]:
     return Estimator(
         estimator,
@@ -1213,6 +1319,10 @@ def save(
         converter=converter,
         compile_mode=compile_mode,
         compile_options=compile_options,
+        optimization=optimization,
+        calibration_data=calibration_data,
+        target_fidelity=target_fidelity,
+        optimization_kwargs=optimization_kwargs,
     ).save(directory=directory, to_json=to_json)
 
 
@@ -1230,6 +1340,10 @@ def make(
     shell_executable: str = '/bin/bash',
     compile_mode: Optional[str] = None,
     compile_options: Optional[Dict] = None,
+    optimization: Optional[str] = None,
+    calibration_data: Optional[np.ndarray] = None,
+    target_fidelity: Optional[float] = None,
+    optimization_kwargs: Optional[Dict] = None,
 ) -> Union[Tuple[np.int64, np.ndarray], Tuple[np.ndarray, np.ndarray],
            Tuple[np.ndarray, None]]:
     return Estimator(
@@ -1240,6 +1354,10 @@ def make(
         converter=converter,
         compile_mode=compile_mode,
         compile_options=compile_options,
+        optimization=optimization,
+        calibration_data=calibration_data,
+        target_fidelity=target_fidelity,
+        optimization_kwargs=optimization_kwargs,
     ).make(
         x,
         n_jobs=n_jobs,
@@ -1263,6 +1381,10 @@ def test(
     normalize: bool = True,
     compile_mode: Optional[str] = None,
     compile_options: Optional[Dict] = None,
+    optimization: Optional[str] = None,
+    calibration_data: Optional[np.ndarray] = None,
+    target_fidelity: Optional[float] = None,
+    optimization_kwargs: Optional[Dict] = None,
 ) -> float:
     return Estimator(
         estimator,
@@ -1272,6 +1394,10 @@ def test(
         converter=converter,
         compile_mode=compile_mode,
         compile_options=compile_options,
+        optimization=optimization,
+        calibration_data=calibration_data,
+        target_fidelity=target_fidelity,
+        optimization_kwargs=optimization_kwargs,
     ).test(
         x,
         n_jobs=n_jobs,

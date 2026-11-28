@@ -140,3 +140,22 @@ pub fn predict_proba(&self, features: &[f64]) -> [f64; N_CLASSES] {
     }
     self.predict_proba_f32_array(&x)
 }
+
+#[inline]
+pub fn predict_batch_f32(&self, batch: &[f32]) -> Vec<usize> {
+    assert!(
+        batch.len() % N_FEATURES == 0,
+        "Batch length {} must be a multiple of N_FEATURES ({})",
+        batch.len(),
+        N_FEATURES
+    );
+    let n_samples = batch.len() / N_FEATURES;
+    let mut out = Vec::with_capacity(n_samples);
+    let mut off = 0usize;
+    while off < batch.len() {
+        let x: &[f32; N_FEATURES] = batch[off..off + N_FEATURES].try_into().unwrap();
+        out.push(self.predict_f32_array(x));
+        off += N_FEATURES;
+    }
+    out
+}

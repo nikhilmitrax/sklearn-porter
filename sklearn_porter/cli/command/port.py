@@ -81,6 +81,14 @@ def config(sub_parser):
         default=0.05,
         help='Confidence margin for certified CP-SAT compilation.'
     )
+    parser.add_argument(
+        '-o',
+        '--optimization',
+        type=str,
+        required=False,
+        choices=['exact', 'quickscorer', 'eytzinger', 'standard'],
+        help='Optional exact Rust optimization mode for RandomForestClassifier.'
+    )
 
     for fn in (arg_skip_warnings, arg_debug, arg_help):
         fn(parser)
@@ -110,6 +118,9 @@ def main(args: Dict, silent: bool = False):
 
     if args.get('template'):
         est.template = args.get('template')
+
+    if args.get('optimization'):
+        est.optimization = args.get('optimization')
 
     out = est.port()
 

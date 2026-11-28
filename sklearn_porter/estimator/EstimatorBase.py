@@ -109,6 +109,7 @@ class EstimatorBase(EstimatorApiABC):
         converter: Callable[[object], str],
         directory: Optional[Union[str, Path]] = None,
         to_json: bool = False,
+        **kwargs
     ) -> Union[str, Tuple[str, str]]:
         """
         Dump an estimator to the filesystem.
@@ -149,7 +150,8 @@ class EstimatorBase(EstimatorApiABC):
             template=template,
             class_name=class_name,
             converter=converter,
-            to_json=to_json
+            to_json=to_json,
+            **kwargs
         )
         if not isinstance(ported, tuple):
             ported = (ported, )

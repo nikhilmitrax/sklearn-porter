@@ -1,7 +1,7 @@
 from copy import deepcopy
 from json import dumps, encoder
 from textwrap import indent
-from typing import Callable, Dict, Tuple, Union
+from typing import Callable, Dict, Optional, Tuple, Union
 
 import numpy as np
 from loguru import logger as L
@@ -16,12 +16,16 @@ from sklearn_porter import enums as enum
 from sklearn_porter import exceptions as exception
 from sklearn_porter.estimator.EstimatorApiABC import EstimatorApiABC
 from sklearn_porter.estimator.EstimatorBase import EstimatorBase
+from sklearn_porter.estimator.RandomForestClassifier.rust_opt import (
+    port_rust_optimized,
+)
 
 
 class RandomForestClassifier(EstimatorBase, EstimatorApiABC):
     """Extract model data and port a RandomForestClassifier classifier."""
 
     SKLEARN_URL = 'sklearn.ensemble.RandomForestClassifier.html'
+    SUPPORTS_RUST_OPTIMIZATION = True
 
     DEFAULT_LANGUAGE = enum.Language.JAVA
     DEFAULT_TEMPLATE = enum.Template.COMBINED
@@ -137,6 +141,10 @@ class RandomForestClassifier(EstimatorBase, EstimatorApiABC):
         class_name: str,
         converter: Callable[[object], str],
         to_json: bool = False,
+        optimization: Optional[str] = None,
+        calibration_data: Optional[np.ndarray] = None,
+        target_fidelity: Optional[float] = None,
+        optimization_kwargs: Optional[Dict] = None,
     ) -> Union[str, Tuple[str, str]]:
         """
         Port an estimator.
@@ -156,6 +164,20 @@ class RandomForestClassifier(EstimatorBase, EstimatorApiABC):
             data. By default a simple string cast `str(value)` will be used.
         to_json : bool (default: False)
             Return the result as JSON string.
+        optimization : Optional[str] (default: None)
+            Optional Rust optimization strategy. Exact (100% lossless) modes:
+            `'exact'` (default for Rust `attached`), `'quickscorer'`, `'eytzinger'`,
+            `'standard'`. Approximate/distilled modes (require `calibration_data`):
+            `'early_exit'`, `'prune'`, `'distill_auto'`, `'distill_tree'`,
+            `'distill_oblivious'`, `'distill_mlp'`.
+        calibration_data : Optional[np.ndarray] (default: None)
+            Training/calibration feature matrix `(n_samples, n_features)` used by
+            approximate/distilled Rust optimization modes.
+        target_fidelity : Optional[float] (default: None)
+            Target teacher-agreement fidelity (e.g. `0.97` or `0.99`) for
+            `'distill_auto'` and `'early_exit'`.
+        optimization_kwargs : Optional[Dict] (default: None)
+            Fine-grained tuning parameters for the selected optimization mode.
 
         Returns
         -------
@@ -169,6 +191,26 @@ class RandomForestClassifier(EstimatorBase, EstimatorApiABC):
         ))
         plas.update(self.meta_info)
         plas.setdefault('method_name', self.DEFAULT_METHOD.value)
+
+        if language is enum.Language.RUST:
+            optimized = port_rust_optimized(
+                estimator=self.estimator,
+                estimators_data=self.model_data.get('estimators'),
+                meta_info=self.meta_info,
+                plas=plas,
+                converter=converter,
+                template_value=template.value,
+                optimization=optimization,
+                calibration_data=calibration_data,
+                target_fidelity=target_fidelity,
+                optimization_kwargs=optimization_kwargs,
+            )
+            if optimized is not None:
+                return optimized
+        elif optimization is not None:
+            raise exception.NotSupportedYetError(
+                'The `optimization` option is only supported for Rust `RandomForestClassifier` / `ExtraTreesClassifier`.'
+            )
 
         # Templates:
         tpls = self._load_templates(language.value.KEY)

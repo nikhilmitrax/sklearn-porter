@@ -350,3 +350,424 @@ def test_rust_cli_subcommands(tmp_path: Path):
         assert (save_dir / 'RandomForestClassifier.rs').exists()
         if tpl == 'exported':
             assert (save_dir / 'RandomForestClassifier.json').exists()
+
+    # Verify CLI --optimization flag for exact modes:
+    for opt in ('exact', 'quickscorer', 'eytzinger', 'standard'):
+        if opt in ('quickscorer', 'eytzinger'):
+            # Fit a pure forest so explicit quickscorer/eytzinger are eligible
+            clf_pure = RandomForestClassifier(n_estimators=6, random_state=0).fit(
+                iris.data, iris.target
+            )
+            pure_path = tmp_path / f'rf_pure_{opt}.joblib'
+            dump(clf_pure, str(pure_path), compress=0)
+            mpath = pure_path
+        else:
+            mpath = model_path
+        ported_opt = port_main(
+            dict(
+                model=str(mpath),
+                language='rust',
+                template='attached',
+                optimization=opt,
+                skip_warnings=True,
+            ),
+            silent=True,
+        )
+        assert 'pub struct RandomForestClassifier' in ported_opt
+        save_opt_dir = tmp_path / f'save_opt_{opt}'
+        save_opt_dir.mkdir()
+        save_main(
+            dict(
+                model=str(mpath),
+                language='rust',
+                template='attached',
+                optimization=opt,
+                directory=str(save_opt_dir),
+                skip_warnings=True,
+            ),
+            silent=True,
+        )
+        assert (save_opt_dir / 'RandomForestClassifier.rs').exists()
+
+
+def _run_batch_and_strict_compile(
+    src_code: str,
+    test_x: np.ndarray,
+    tmp_path: Path,
+    tag: str,
+    class_name: str = 'RandomForestClassifier',
+    extra_rustc_flags=None,
+):
+    """Compile generated Rust code with `-D warnings` and evaluate predict/proba/batch on test_x."""
+    rs_lib = src_code[:src_code.index('fn main()')]
+    n_samples, n_features = test_x.shape
+
+    flat_f32 = ', '.join(
+        f'{float(np.float32(v))}_f32' for row in test_x for v in row
+    )
+    harness = rs_lib + f"""
+fn main() {{
+    let clf = {class_name};
+    let data: [f32; {n_samples * n_features}] = [{flat_f32}];
+    let batch_preds = clf.predict_batch_f32(&data);
+    assert_eq!(batch_preds.len(), {n_samples});
+    for i in 0..{n_samples} {{
+        let row = &data[i * {n_features}..(i + 1) * {n_features}];
+        let p = clf.predict_f32(row);
+        assert_eq!(p, batch_preds[i]);
+        let probs = clf.predict_proba_f32(row);
+        print!("{{}}", p);
+        for &pr in &probs {{
+            print!(" {{:.15}}", pr);
+        }}
+        println!();
+    }}
+}}
+"""
+    src_path = tmp_path / f'{tag}.rs'
+    bin_path = tmp_path / f'{tag}_bin'
+    src_path.write_text(harness, encoding='utf-8')
+    cmd = ['rustc', '-D', 'warnings', '-C', 'opt-level=3']
+    if extra_rustc_flags:
+        cmd.extend(extra_rustc_flags)
+    cmd.extend([str(src_path), '-o', str(bin_path)])
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    assert res.returncode == 0, (
+        f'rustc failed for {tag}:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}'
+    )
+    out = subprocess.check_output([str(bin_path)], text=True).strip().splitlines()
+    assert len(out) == n_samples
+    preds = []
+    probas = []
+    for line in out:
+        parts = line.split()
+        preds.append(int(parts[0]))
+        probas.append([float(v) for v in parts[1:]])
+    return np.array(preds, dtype=np.int64), np.array(probas, dtype=np.float64)
+
+
+@pytest.mark.parametrize('optimization', ['exact', 'quickscorer', 'eytzinger', 'standard'])
+def test_rust_exact_optimizations_all_lane_widths(tmp_path: Path, optimization: str):
+    """Verify 100% lossless exactness across u16 (iris), u32 (cancer), and u64 (33..64 leaves) QuickScorer + Eytzinger."""
+    from sklearn.datasets import load_wine
+
+    # 1) u16 lane width (iris, 3 classes, <=16 leaves, pure)
+    iris = load_iris()
+    clf_iris = RandomForestClassifier(n_estimators=20, random_state=42).fit(
+        iris.data, iris.target
+    )
+    # 2) u32 lane width (breast_cancer, 2 classes, 17..32 leaves, pure)
+    cancer = load_breast_cancer()
+    clf_cancer = RandomForestClassifier(n_estimators=20, random_state=42).fit(
+        cancer.data, cancer.target
+    )
+    max_leaves_bc = max(
+        int(np.sum(e.tree_.threshold == -2.0)) for e in clf_cancer.estimators_
+    )
+    assert 17 <= max_leaves_bc <= 32
+
+    # 3) u64 lane width (synthetic 4-class, 33..64 pure leaves, hits exact bit-63 boundary!)
+    # Explicitly exercises pure SSE2 64-bit equality emulation AND AVX2 path.
+    x_syn, y_syn = make_classification(
+        n_samples=400,
+        n_features=10,
+        n_informative=8,
+        n_redundant=2,
+        n_classes=4,
+        n_clusters_per_class=1,
+        random_state=7,
+    )
+    clf_u64 = RandomForestClassifier(n_estimators=16, random_state=7).fit(x_syn, y_syn)
+    max_leaves_u64 = max(
+        int(np.sum(e.tree_.threshold == -2.0)) for e in clf_u64.estimators_
+    )
+    assert 33 <= max_leaves_u64 <= 64
+
+    # 4) wine (3 classes, pure)
+    wine = load_wine()
+    clf_wine = RandomForestClassifier(n_estimators=20, random_state=42).fit(
+        wine.data, wine.target
+    )
+
+    cases = [
+        ('iris', clf_iris, iris.data[:30]),
+        ('cancer', clf_cancer, cancer.data[:30]),
+        ('u64_4cls', clf_u64, x_syn[:30]),
+        ('wine', clf_wine, wine.data[:30]),
+    ]
+
+    for name, clf, test_x in cases:
+        est = Estimator(
+            clf, language='rust', template='attached', optimization=optimization
+        )
+        code_json = est.port(to_json=True)
+        code_text = est.port(to_json=False)
+        # Verify both JSON and plain text CLI mains compile with -D warnings:
+        for suffix, code in (('json', code_json), ('text', code_text)):
+            src = tmp_path / f'{optimization}_{name}_{suffix}.rs'
+            binp = tmp_path / f'{optimization}_{name}_{suffix}'
+            src.write_text(code, encoding='utf-8')
+            _compile_rust_strict(src, binp)
+
+        # Verify exact predictions, probabilities, and predict_batch_f32 (baseline SSE2):
+        preds, probas = _run_batch_and_strict_compile(
+            code_json, test_x, tmp_path, f'{optimization}_{name}_sse2'
+        )
+        assert np.array_equal(preds, clf.predict(test_x)), f'{optimization} {name} predict mismatch'
+        assert np.allclose(probas, clf.predict_proba(test_x), atol=1e-12, rtol=1e-12), (
+            f'{optimization} {name} proba mismatch'
+        )
+
+        # Also test AVX2 codegen path explicitly for quickscorer on u64_4cls and iris:
+        if optimization == 'quickscorer' and name in ('iris', 'u64_4cls'):
+            preds_avx, probas_avx = _run_batch_and_strict_compile(
+                code_json,
+                test_x,
+                tmp_path,
+                f'{optimization}_{name}_avx2',
+                extra_rustc_flags=['-C', 'target-feature=+avx2'],
+            )
+            assert np.array_equal(preds_avx, clf.predict(test_x))
+            assert np.allclose(probas_avx, clf.predict_proba(test_x), atol=1e-12, rtol=1e-12)
+
+
+@pytest.mark.parametrize('clf_cls', [RandomForestClassifier, ExtraTreesClassifier])
+@pytest.mark.parametrize('optimization', ['exact', 'eytzinger', 'standard'])
+def test_rust_exact_digits_multiclass(tmp_path: Path, clf_cls, optimization: str):
+    """Verify exact modes on 64D 10-class digits (where QuickScorer is ineligible -> Eytzinger)."""
+    digits = load_digits()
+    clf = clf_cls(n_estimators=25, random_state=42).fit(digits.data, digits.target)
+    est = Estimator(clf, language='rust', template='attached', optimization=optimization)
+    code = est.port(to_json=True)
+    if optimization in ('exact', 'eytzinger'):
+        assert 'Hot-Root Eytzinger' in code
+
+    test_x = digits.data[:40]
+    preds, probas = _run_batch_and_strict_compile(
+        code,
+        test_x,
+        tmp_path,
+        f'digits_{clf_cls.__name__}_{optimization}',
+        class_name=clf_cls.__name__,
+    )
+    assert np.array_equal(preds, clf.predict(test_x))
+    assert np.allclose(probas, clf.predict_proba(test_x), atol=1e-12, rtol=1e-12)
+
+
+def test_rust_exact_impure_fallback_and_ineligible_errors(tmp_path: Path):
+    """Impure forests fall back cleanly under `exact` and raise ValueError under explicit `quickscorer`/`eytzinger`."""
+    cancer = load_breast_cancer()
+    clf_impure = RandomForestClassifier(
+        n_estimators=10, max_depth=2, random_state=0
+    ).fit(cancer.data, cancer.target)
+
+    # `exact` gracefully falls back to standard attached (100% lossless)
+    est_exact = Estimator(
+        clf_impure, language='rust', template='attached', optimization='exact'
+    )
+    preds, probas = _run_batch_and_strict_compile(
+        est_exact.port(to_json=True), cancer.data[:20], tmp_path, 'impure_exact'
+    )
+    assert np.array_equal(preds, clf_impure.predict(cancer.data[:20]))
+    assert np.allclose(probas, clf_impure.predict_proba(cancer.data[:20]), atol=1e-12)
+
+    # Explicit quickscorer/eytzinger report clear eligibility error
+    with pytest.raises(ValueError, match='quickscorer'):
+        Estimator(
+            clf_impure, language='rust', template='attached', optimization='quickscorer'
+        ).port()
+    with pytest.raises(ValueError, match='eytzinger'):
+        Estimator(
+            clf_impure, language='rust', template='attached', optimization='eytzinger'
+        ).port()
+
+    # 10-class pure forest is ineligible for quickscorer (2 <= n_classes <= 4)
+    digits = load_digits()
+    clf_digits = RandomForestClassifier(n_estimators=5, random_state=0).fit(
+        digits.data, digits.target
+    )
+    with pytest.raises(ValueError, match='quickscorer'):
+        Estimator(
+            clf_digits, language='rust', template='attached', optimization='quickscorer'
+        ).port()
+
+
+APPROX_MODES = [
+    'early_exit',
+    'prune',
+    'distill_auto',
+    'distill_tree',
+    'distill_oblivious',
+    'distill_mlp',
+]
+
+
+@pytest.mark.parametrize('optimization', APPROX_MODES)
+def test_rust_approximate_and_distilled_breast_cancer(tmp_path: Path, optimization: str):
+    """Verify all approximate/distilled Rust modes on held-out breast_cancer split."""
+    from sklearn.model_selection import train_test_split
+
+    cancer = load_breast_cancer()
+    X_tr, X_te, y_tr, _ = train_test_split(
+        cancer.data, cancer.target, test_size=0.3, stratify=cancer.target, random_state=42
+    )
+    clf = RandomForestClassifier(n_estimators=40, random_state=42).fit(X_tr, y_tr)
+
+    est = Estimator(
+        clf,
+        language='rust',
+        template='attached',
+        optimization=optimization,
+        calibration_data=X_tr,
+        target_fidelity=0.97 if optimization != 'early_exit' else 0.99,
+    )
+    code_json = est.port(to_json=True)
+    code_text = est.port(to_json=False)
+
+    # Both JSON and non-JSON mains compile with zero warnings:
+    for suffix, code in (('json', code_json), ('text', code_text)):
+        src = tmp_path / f'bc_{optimization}_{suffix}.rs'
+        binp = tmp_path / f'bc_{optimization}_{suffix}'
+        src.write_text(code, encoding='utf-8')
+        _compile_rust_strict(src, binp)
+
+    preds, probas = _run_batch_and_strict_compile(
+        code_json, X_te, tmp_path, f'bc_eval_{optimization}'
+    )
+    teacher_preds = clf.predict(X_te)
+    agreement = float(np.mean(preds == teacher_preds))
+
+    min_fid = 0.96 if optimization in ('early_exit', 'prune') else 0.93
+    assert agreement >= min_fid, (
+        f'{optimization} agreement on breast_cancer {agreement:.4f} < {min_fid}'
+    )
+    assert np.all(probas >= -1e-9) and np.all(probas <= 1.0 + 1e-9)
+    assert np.allclose(probas.sum(axis=1), 1.0, atol=1e-4)
+
+
+@pytest.mark.parametrize('optimization', APPROX_MODES)
+def test_rust_approximate_and_distilled_digits(tmp_path: Path, optimization: str):
+    """Verify all approximate/distilled Rust modes on held-out 64D 10-class digits split."""
+    from sklearn.model_selection import train_test_split
+
+    digits = load_digits()
+    X_tr, X_te, y_tr, _ = train_test_split(
+        digits.data, digits.target, test_size=0.2, stratify=digits.target, random_state=42
+    )
+    clf = RandomForestClassifier(n_estimators=50, random_state=42).fit(X_tr, y_tr)
+
+    est = Estimator(
+        clf,
+        language='rust',
+        template='attached',
+        optimization=optimization,
+        calibration_data=X_tr,
+        target_fidelity=0.95 if optimization != 'early_exit' else 0.99,
+    )
+    code = est.port(to_json=True)
+    if optimization == 'distill_auto':
+        # On 64D 10-class digits, single tree cannot hit 95% fidelity -> picks Oblivious Trees
+        assert 'distill_oblivious' in code
+
+    preds, probas = _run_batch_and_strict_compile(
+        code, X_te, tmp_path, f'digits_eval_{optimization}'
+    )
+    teacher_preds = clf.predict(X_te)
+    agreement = float(np.mean(preds == teacher_preds))
+
+    min_fids = {
+        'early_exit': 0.96,
+        'prune': 0.93,
+        'distill_auto': 0.93,
+        'distill_oblivious': 0.92,
+        'distill_mlp': 0.92,
+        'distill_tree': 0.84,
+    }
+    assert agreement >= min_fids[optimization], (
+        f'{optimization} agreement on digits {agreement:.4f} < {min_fids[optimization]}'
+    )
+    assert np.all(probas >= -1e-9) and np.all(probas <= 1.0 + 1e-9)
+    assert np.allclose(probas.sum(axis=1), 1.0, atol=1e-4)
+
+
+def test_rust_distill_auto_picks_single_tree_on_iris(tmp_path: Path):
+    """On simple datasets like iris, distill_auto should select Born-Again Single Tree."""
+    from sklearn.model_selection import train_test_split
+
+    iris = load_iris()
+    X_tr, X_te, y_tr, _ = train_test_split(
+        iris.data, iris.target, test_size=0.3, stratify=iris.target, random_state=42
+    )
+    clf = RandomForestClassifier(n_estimators=30, random_state=42).fit(X_tr, y_tr)
+    code = Estimator(
+        clf,
+        language='rust',
+        template='attached',
+        optimization='distill_auto',
+        calibration_data=X_tr,
+        target_fidelity=0.97,
+    ).port(to_json=True)
+    assert 'distill_tree' in code
+    preds, _ = _run_batch_and_strict_compile(code, X_te, tmp_path, 'iris_auto_tree')
+    assert float(np.mean(preds == clf.predict(X_te))) >= 0.95
+
+
+def test_rust_optimization_error_handling_and_module_helpers(tmp_path: Path):
+    """Validate error messages for invalid options and verify module-level helper API."""
+    from sklearn.svm import SVC
+
+    from sklearn_porter import exceptions as exception
+    from sklearn_porter import port as porter_port
+
+    iris = load_iris()
+    clf = RandomForestClassifier(n_estimators=10, random_state=0).fit(
+        iris.data, iris.target
+    )
+
+    # Invalid optimization name
+    with pytest.raises(ValueError, match='Invalid Rust optimization'):
+        Estimator(clf, language='rust', template='attached', optimization='magic').port()
+
+    # Approximate mode without calibration_data
+    with pytest.raises(ValueError, match='calibration_data'):
+        Estimator(
+            clf, language='rust', template='attached', optimization='distill_auto'
+        ).port()
+
+    # Bad calibration_data shape
+    with pytest.raises(ValueError, match='shape'):
+        Estimator(
+            clf,
+            language='rust',
+            template='attached',
+            optimization='distill_tree',
+            calibration_data=np.zeros((10, 2)),
+        ).port()
+
+    # Approximate mode with template='exported'
+    with pytest.raises(ValueError, match='exported'):
+        Estimator(
+            clf,
+            language='rust',
+            template='exported',
+            optimization='prune',
+            calibration_data=iris.data,
+        ).port()
+
+    # Optimization passed for non-Rust language
+    with pytest.raises(exception.NotSupportedYetError):
+        Estimator(
+            clf, language='c', template='combined', optimization='quickscorer'
+        ).port()
+
+    # Optimization passed for unsupported estimator
+    svc = SVC(kernel='rbf').fit(iris.data, iris.target)
+    with pytest.raises(exception.NotSupportedYetError):
+        Estimator(svc, language='c', template='combined', optimization='exact').port()
+
+    # Module-level port() forwards optimization cleanly
+    code = porter_port(
+        clf, language='rust', template='attached', optimization='eytzinger'
+    )
+    assert 'Hot-Root Eytzinger' in code
+

@@ -56,6 +56,14 @@ def config(sub_parser):
         help='The name of the template.'
     )
     parser.add_argument(
+        '-o',
+        '--optimization',
+        type=str,
+        required=False,
+        choices=['exact', 'quickscorer', 'eytzinger', 'standard'],
+        help='Optional exact Rust optimization mode for RandomForestClassifier.'
+    )
+    parser.add_argument(
         '--directory',
         type=str,
         required=False,
@@ -118,6 +126,9 @@ def main(args: Dict, silent: bool = False):
 
     if args.get('template'):
         est.template = args.get('template')
+
+    if args.get('optimization'):
+        est.optimization = args.get('optimization')
 
     directory = args.get('directory')
     if not directory:
